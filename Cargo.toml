@@ -27,3 +27,8 @@ opt-level = 3
 [[example]]
 name = "custody_timing"
 required-features = ["std"]
+
+[[bench]]
+name = "sign_parallel"
+harness = false
+required-features = ["std"]

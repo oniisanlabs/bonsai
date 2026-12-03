@@ -420,6 +420,9 @@ fn custody_case() -> Case {
     assert!(verify(&public_key, &message, &signature));
     let serial = SigningKey::build(KeyMode::Custody, seeds[0], seeds[1], seeds[2], 1);
     assert_eq!(serial.public_key(), public_key);
+    #[cfg(feature = "std")]
+    assert_eq!(serial.sign_with_workers(&message, 1), signature);
+    #[cfg(not(feature = "std"))]
     assert_eq!(serial.sign(&message), signature);
     Case {
         name: "custody-high-position",
@@ -829,5 +832,64 @@ fn message_hashes_follow_the_specified_layout() {
         assert_eq!(&inner_input[..20], MESSAGE_LABEL);
         assert_eq!(&digest_input[..20], DIGEST_LABEL);
         assert_ne!(MESSAGE_LABEL, DIGEST_LABEL);
+    }
+}
+
+/// Parallel signing must produce the exact same bytes and smallest one-time counters as serial
+/// signing across worker counts and key modes.
+#[cfg(feature = "std")]
+#[test]
+fn parallel_signing_matches_serial_across_worker_counts() {
+    let seeds = counting_seeds();
+    for mode in [KeyMode::Regular, KeyMode::Custody] {
+        let signer = SigningKey::from_seeds(mode, seeds[0], seeds[1], seeds[2]);
+        let public_key = signer.public_key();
+        for number in [130u32, 131, 132] {
+            let message = fixture_message(number);
+            let serial = signer.sign_with_workers(&message, 1);
+            assert!(verify(&public_key, &message, &serial));
+            assert_eq!(
+                smallest_counters(&public_key, &message, &serial),
+                [true; HEIGHTS.len()],
+                "{mode:?} message {number}"
+            );
+            for workers in [0, 2, 4, 8] {
+                assert_eq!(
+                    signer.sign_with_workers(&message, workers),
+                    serial,
+                    "{mode:?} message {number} workers {workers}"
+                );
+            }
+        }
+    }
+}
+
+/// Even when a higher counter batch finishes before a lower one, parallel search must still
+/// return the globally smallest qualifying counter.
+#[cfg(feature = "std")]
+#[test]
+fn parallel_counter_search_returns_the_smallest_match() {
+    use crate::sign::find_smallest_counter_parallel;
+    use std::time::Duration;
+
+    for workers in [2, 4, 8] {
+        for target in [0u32, 1, 127, 128, 129, 255, 256, 513] {
+            let (found, tag) = find_smallest_counter_parallel(workers, |counter| {
+                (counter == target || counter == target + 128 || counter == target + 257)
+                    .then_some(counter ^ 0x5a5a_5a5a)
+            });
+            assert_eq!(found, target, "workers {workers}, target {target}");
+            assert_eq!(tag, target ^ 0x5a5a_5a5a);
+        }
+
+        // Delay the lower matching batch so a higher batch finds its match first.
+        let (found, ()) = find_smallest_counter_parallel(workers, |counter| {
+            if counter == 127 {
+                std::thread::sleep(Duration::from_millis(2));
+                return Some(());
+            }
+            (counter == 256 || counter == 384).then_some(())
+        });
+        assert_eq!(found, 127, "workers {workers}");
     }
 }
