@@ -16,8 +16,9 @@ fn main() {
     for number in 130u32..160 {
         let mut message = b"ZPQ-SHA2-160 fixture message no.".to_vec();
         message.extend(number.to_be_bytes());
+        // The published figures are for one thread; `sign` would use all four CPUs.
         let start = Instant::now();
-        let signature = key.sign(&message);
+        let signature = key.sign_with_workers(&message, 1);
         let signing = start.elapsed().as_secs_f64();
         assert!(verify(&key.public_key(), &message, &signature));
         println!("{number},{setup:.6},{signing:.6},{}", signature.len());

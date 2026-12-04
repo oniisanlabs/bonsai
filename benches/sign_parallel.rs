@@ -1,6 +1,7 @@
 //! Compare single-threaded and multi-threaded signing across the 30 fixture messages.
 //!
-//! Run with `cargo bench --locked` (or pass `--workers N`; defaults to `min(4, CPUs)`).
+//! Run with `cargo bench --locked --bench sign_parallel` (or add `-- --workers N`, at least 2;
+//! defaults to `min(4, CPUs)`).
 use std::time::Instant;
 use zpq_sha2_160::{verify, KeyMode, SigningKey, SIGNATURE_BYTES};
 
@@ -16,12 +17,16 @@ fn parse_workers(available: usize) -> usize {
         } else {
             continue;
         };
-        return value
+        let workers = value
             .parse::<usize>()
-            .expect("--workers must be a positive integer")
-            .max(1);
+            .expect("--workers must be an integer");
+        assert!(
+            workers >= 2,
+            "--workers must be at least 2: the serial row already times one"
+        );
+        return workers;
     }
-    available.clamp(1, 4)
+    available.clamp(2, 4)
 }
 
 fn fixture_message(number: u32) -> Vec<u8> {
@@ -51,7 +56,7 @@ fn summarize(samples_ms: &[f64]) -> (f64, f64, f64, f64, f64) {
     (mean, median, p90, sorted[0], sorted[n - 1])
 }
 
-fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize) {
+fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize, default_workers: usize) {
     let start = Instant::now();
     let key = SigningKey::from_seeds(mode, [1; 20], [2; 20], [3; 20]);
     let setup_s = start.elapsed().as_secs_f64();
@@ -62,6 +67,7 @@ fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize) {
 
     let mut serial_ms = Vec::with_capacity(MESSAGES);
     let mut parallel_ms = Vec::with_capacity(MESSAGES);
+    let mut default_ms = Vec::with_capacity(MESSAGES);
 
     // Interleave serial and parallel runs on the same messages to reduce frequency drift.
     for (i, number) in (130u32..130 + MESSAGES as u32).enumerate() {
@@ -80,10 +86,16 @@ fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize) {
         assert!(verify(&pk, &message, &p_sig));
         serial_ms.push(s_ms);
         parallel_ms.push(p_ms);
+
+        let start = Instant::now();
+        let d_sig = key.sign(&message);
+        default_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(d_sig, s_sig, "{label} message {number}: sign() mismatch");
     }
 
     let (s_mean, s_med, s_p90, s_min, s_max) = summarize(&serial_ms);
     let (p_mean, p_med, p_p90, p_min, p_max) = summarize(&parallel_ms);
+    let (d_mean, d_med, d_p90, d_min, d_max) = summarize(&default_ms);
 
     println!("\n=== {label} (setup {setup_s:.3} s, {MESSAGES} messages: 130..159) ===");
     println!(
@@ -104,21 +116,41 @@ fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize) {
         p_max
     );
     println!(
-        "speedup: median {:.2}x ({:.1}% faster), p90 {:.2}x ({:.1}% faster)",
+        "{:<16} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
+        format!("{default_workers} (sign)"),
+        d_mean,
+        d_med,
+        d_p90,
+        d_min,
+        d_max
+    );
+    println!(
+        "speedup: median {:.2}x ({:.1}% less time), p90 {:.2}x ({:.1}% less time)",
         s_med / p_med,
         (1.0 - p_med / s_med) * 100.0,
         s_p90 / p_p90,
         (1.0 - p_p90 / s_p90) * 100.0
     );
+    println!(
+        "sign() speedup: median {:.2}x ({:.1}% less time), p90 {:.2}x ({:.1}% less time)",
+        s_med / d_med,
+        (1.0 - d_med / s_med) * 100.0,
+        s_p90 / d_p90,
+        (1.0 - d_p90 / s_p90) * 100.0
+    );
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`. `cargo test --all-targets` does not, and has nothing to time.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let parallel_workers = parse_workers(available);
     println!(
         "arch={} available_cpus={available} parallel_workers={parallel_workers}",
         std::env::consts::ARCH
     );
-    bench_mode("custody", KeyMode::Custody, parallel_workers);
-    bench_mode("regular", KeyMode::Regular, parallel_workers);
+    bench_mode("custody", KeyMode::Custody, parallel_workers, available);
+    bench_mode("regular", KeyMode::Regular, parallel_workers, available);
 }

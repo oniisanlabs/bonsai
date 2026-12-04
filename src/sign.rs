@@ -71,6 +71,7 @@ pub struct SigningKey {
     public_key: [u8; PUBLIC_KEY_BYTES],
     hashes: Hashes<Signer>,
     top: Levels,
+    workers: usize,
 }
 
 impl SigningKey {
@@ -83,6 +84,20 @@ impl SigningKey {
     #[must_use]
     pub fn from_seeds(mode: KeyMode, sk_seed: Node, sk_prf: Node, pk_seed: Node) -> Self {
         Self::build(mode, sk_seed, sk_prf, pk_seed, default_workers())
+    }
+
+    /// A process that already signs on several threads should pass one worker, so that concurrent
+    /// calls do not compete for the same CPUs.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn from_seeds_with_workers(
+        mode: KeyMode,
+        sk_seed: Node,
+        sk_prf: Node,
+        pk_seed: Node,
+        workers: usize,
+    ) -> Self {
+        Self::build(mode, sk_seed, sk_prf, pk_seed, workers)
     }
 
     pub(crate) fn build(
@@ -101,6 +116,7 @@ impl SigningKey {
             public_key: [0; PUBLIC_KEY_BYTES],
             hashes: Hashes::<Signer>::new(&pk_seed),
             top: Vec::new(),
+            workers,
         };
         let top = Position::new(TOP_LAYER, 0);
         key.public_key[..N].copy_from_slice(&pk_seed);
@@ -123,10 +139,11 @@ impl SigningKey {
     /// emitting the smallest qualifying counter in every layer.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_BYTES] {
-        self.sign_choosing(message, default_workers(), None)
+        self.sign_choosing(message, self.workers, None)
     }
 
-    /// Signs the exact `message` bytes using up to `workers` threads (at least one).
+    /// Signs the exact `message` bytes using up to `workers` threads (at least one). The lifetime
+    /// budget given for [`Self::sign`] applies here too.
     ///
     /// The output is identical for any worker count: parallel one-time counter search always
     /// returns the smallest qualifying counter in every layer.
@@ -229,6 +246,7 @@ impl SigningKey {
                 });
                 let chosen = digest.fors_leaves[tree];
                 proof[..N].copy_from_slice(&secret(chosen));
+                assert_eq!(levels.len(), FORS_HEIGHT + 1, "one sibling per proof slot");
                 for (slot, sibling) in proof[N..]
                     .chunks_exact_mut(N)
                     .zip(sibling_path(&levels, chosen))
@@ -262,6 +280,7 @@ impl SigningKey {
     /// Appends the one-time signature of `message` under the key at `key`, trying counters from
     /// zero until the digit sum qualifies. Parallel search always returns the smallest qualifying
     /// counter; a custom `sum_ok` runs serially so test predicates can inspect counters in order.
+    /// A one-time key that released a second set of digits would be close to forgeable.
     fn wots_sign(
         &self,
         key: Position,
@@ -270,6 +289,8 @@ impl SigningKey {
         sum_ok: Option<&dyn Fn(usize, bool, u32) -> bool>,
         out: &mut Vec<u8>,
     ) {
+        let honest =
+            |clear: bool, digits: &wots::Digits| clear && wots::digit_sum(digits) == WOTS_DIGIT_SUM;
         let serial = || {
             (0..=u32::MAX)
                 .find_map(|counter| {
@@ -277,7 +298,7 @@ impl SigningKey {
                     let (clear, digits) = wots::digits(&self.hashes, key, message, &counter);
                     let ok = match sum_ok {
                         Some(check) => check(key.layer, clear, wots::digit_sum(&digits)),
-                        None => clear && wots::digit_sum(&digits) == WOTS_DIGIT_SUM,
+                        None => honest(clear, &digits),
                     };
                     ok.then_some((counter, digits))
                 })
@@ -288,7 +309,7 @@ impl SigningKey {
             let (counter, digits) = find_smallest_counter_parallel(workers, |counter| {
                 let bytes = counter.to_be_bytes();
                 let (clear, digits) = wots::digits(&self.hashes, key, message, &bytes);
-                (clear && wots::digit_sum(&digits) == WOTS_DIGIT_SUM).then_some(digits)
+                honest(clear, &digits).then_some(digits)
             });
             (counter.to_be_bytes(), digits)
         } else {
@@ -343,20 +364,30 @@ impl SigningKey {
     }
 }
 
-/// Processes `items` in contiguous chunks across up to `workers` threads, running the first chunk
-/// on the calling thread so `workers` threads execute in parallel without oversubscribing.
+/// Processes `items` in contiguous chunks across up to `workers` threads, the calling thread
+/// among them so `workers` threads execute in parallel without oversubscribing.
 fn run_chunks<T: Send>(items: &mut [T], workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
     #[cfg(feature = "std")]
     if workers > 1 && items.len() > 1 {
         let chunk_size = items.len().div_ceil(workers);
-        let (first, rest) = items.split_at_mut(chunk_size.min(items.len()));
+        let threads = items.len().div_ceil(chunk_size);
+        // A shared queue, so that chunks meant for a thread the system refused still get filled.
+        let chunks = std::sync::Mutex::new(items.chunks_mut(chunk_size).enumerate());
+        let work = || loop {
+            let next = chunks.lock().unwrap().next();
+            let Some((i, chunk)) = next else { break };
+            fill(i * chunk_size, chunk);
+        };
         std::thread::scope(|scope| {
-            for (i, chunk) in rest.chunks_mut(chunk_size).enumerate() {
-                let start = (i + 1) * chunk_size;
-                let fill = &fill;
-                scope.spawn(move || fill(start, chunk));
+            for _ in 1..threads {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .is_err()
+                {
+                    break;
+                }
             }
-            fill(0, first);
+            work();
         });
         return;
     }
@@ -365,8 +396,8 @@ fn run_chunks<T: Send>(items: &mut [T], workers: usize, fill: impl Fn(usize, &mu
     fill(0, items);
 }
 
-/// Searches `0..=u32::MAX` across `workers` threads and returns the smallest counter for which
-/// `check` returns `Some`.
+/// Searches `0..=u32::MAX` across up to `workers` threads and returns the smallest counter for
+/// which `check` returns `Some`.
 ///
 /// Workers claim disjoint 128-counter batches upward (`2^25` batches in all, well below
 /// `u32::MAX`) and record the lowest batch containing a match via `AtomicU32::fetch_min`.
@@ -382,6 +413,8 @@ pub(crate) fn find_smallest_counter_parallel<T: Send>(
     const BATCH_BITS: u32 = 7;
     const BATCH_SIZE: u32 = 1 << BATCH_BITS;
     const TOTAL_BATCHES: u32 = 1 << (32 - BATCH_BITS);
+    // A search takes about 32 batches on average, so more threads only add start-up cost.
+    const MAX_WORKERS: usize = 16;
 
     let next_batch = AtomicU32::new(0);
     let best_batch = AtomicU32::new(u32::MAX);
@@ -404,7 +437,10 @@ pub(crate) fn find_smallest_counter_parallel<T: Send>(
     };
 
     let found = std::thread::scope(|scope| {
-        let handles: Vec<_> = (1..workers.max(1)).map(|_| scope.spawn(search)).collect();
+        // A refused thread is not needed: the others, or the caller alone, still scan every batch.
+        let handles: Vec<_> = (1..workers.clamp(1, MAX_WORKERS))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, search).ok())
+            .collect();
         let mut found = search();
         for handle in handles {
             if let Some(candidate) = handle.join().expect("counter search thread panicked") {

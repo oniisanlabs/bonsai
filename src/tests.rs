@@ -509,6 +509,11 @@ fn vector_files() -> Vec<(String, Vec<u8>)> {
     for number in 130..140 {
         let message = fixture_message(number);
         let signature = signer.sign(&message);
+        assert_eq!(
+            smallest_counters(&signer.public_key(), &message, &signature),
+            [true; HEIGHTS.len()],
+            "fixture {number}"
+        );
         sums += &format!("{}  {number}.sig\n", hex(&Sha256::digest(signature)));
         files.push((format!("{number}.msg"), message));
         files.push((format!("{number}.sig"), signature.to_vec()));
@@ -853,7 +858,7 @@ fn parallel_signing_matches_serial_across_worker_counts() {
                 [true; HEIGHTS.len()],
                 "{mode:?} message {number}"
             );
-            for workers in [0, 2, 4, 8] {
+            for workers in [0, 2, 3, 4, 8, 18, 64] {
                 assert_eq!(
                     signer.sign_with_workers(&message, workers),
                     serial,
@@ -884,11 +889,10 @@ fn parallel_counter_search_returns_the_smallest_match() {
 
         // Delay the lower matching batch so a higher batch finds its match first.
         let (found, ()) = find_smallest_counter_parallel(workers, |counter| {
-            if counter == 127 {
+            if counter == 5 {
                 std::thread::sleep(Duration::from_millis(2));
-                return Some(());
             }
-            (counter == 256 || counter == 384).then_some(())
+            (counter == 127 || counter == 256 || counter == 384).then_some(())
         });
         assert_eq!(found, 127, "workers {workers}");
     }
