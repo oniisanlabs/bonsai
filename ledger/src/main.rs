@@ -2,6 +2,8 @@
 
 #![no_std]
 #![no_main]
+// A bench build serves only the bench commands, so the fixture signer goes unused.
+#![cfg_attr(feature = "bench", allow(dead_code, unreachable_code))]
 
 mod address;
 mod fixture;
@@ -83,14 +85,20 @@ impl TryFrom<ApduHeader> for Instruction {
 }
 
 fn home() -> NbglHomeAndSettings {
+    #[cfg(target_os = "nanosplus")]
     const GLYPH: NbglGlyph =
         NbglGlyph::from_include(include_gif!("glyphs/home_nano_nbgl.png", NBGL));
+    #[cfg(target_os = "flex")]
+    const GLYPH: NbglGlyph = NbglGlyph::from_include(include_gif!("glyphs/crab_64x64.gif", NBGL));
 
-    NbglHomeAndSettings::new().glyph(&GLYPH).infos(
+    let home = NbglHomeAndSettings::new().glyph(&GLYPH).infos(
         "ZPQ 7812 Test",
         env!("CARGO_PKG_VERSION"),
         "Valar Group",
-    )
+    );
+    #[cfg(feature = "bench")]
+    let home = home.tagline("Bonsai bench, run from the computer over USB.");
+    home
 }
 
 #[no_mangle]
@@ -100,6 +108,9 @@ extern "C" fn sample_main(_arg0: u32) {
 
     let mut home = home();
     home.show_and_return();
+
+    #[cfg(feature = "bench")]
+    scheme::bench::serve(comm);
 
     let mut signer = Signer::new();
 

@@ -12,13 +12,23 @@ default = ["std", "ring-verifier"]
 ring-verifier = ["dep:ring"]
 std = ["sign"]
 # Key generation and signing. Verification alone needs no allocator.
-sign = ["dep:hmac", "dep:zeroize"]
+sign = ["dep:zeroize"]
+# Phase timing and hash-call counts for profiling on devices. See `src/trace.rs`.
+trace = []
+# For Cortex-M4 and M7 only: run the signer's SHA-512 compressions through lib25519's assembly
+# in `asm/` (CC0-1.0), about a third faster per block than the compact Rust loop on a Keystone 3.
+# A Cortex-M0 can't build it, and on a Cortex-M3 its long multiplies take data-dependent time.
+# Targets other than 32-bit little-endian ARM ignore it.
+sha512-m4-asm = []
 
 [dependencies]
-hmac = { version = "0.12.1", optional = true }
 ring = { optional = true, version = "0.17.14", default-features = false }
-sha2 = { version = "0.10.9", default-features = false }
+sha2 = { version = "0.10.9", default-features = false, features = ["compress"] }
 zeroize = { version = "1.8", default-features = false, optional = true }
+
+[dev-dependencies]
+# An independent HMAC to check the signer's own against.
+hmac = "0.12.1"
 
 # Building a key and signing take a few hundred thousand hashes.
 [profile.test]

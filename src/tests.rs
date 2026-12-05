@@ -373,7 +373,7 @@ fn smallest_counters(
 /// the public seed, the message label, the message, then the counter.
 fn randomizer_for(sk_prf: &[u8; N], public_key: &[u8], message: &[u8], counter: u32) -> [u8; N] {
     let mut transcript = public_key[..N].to_vec();
-    transcript.extend(b"ZPQ-SHA2-160/FORS/v4");
+    transcript.extend(b"ZPQ-SHA2-160/FORS/v1");
     transcript.extend(message);
     transcript.extend(counter.to_be_bytes());
     assert_eq!(transcript.len(), 44 + message.len());
@@ -674,6 +674,53 @@ fn signs_and_verifies_messages_of_many_lengths() {
     }
 }
 
+/// A traced key setup and signature give the same key and signature as the untraced calls,
+/// lap each phase once, and count at least the hashes a regular key's structure needs. The
+/// counters are shared with tests running alongside, so only lower bounds are exact.
+#[cfg(feature = "trace")]
+#[test]
+fn tracing_changes_nothing_and_counts_every_hash() {
+    // Each reading is one tick later, so every phase lapped once reads exactly one.
+    let mut ticks = 0;
+    let mut clock = || {
+        ticks += 1;
+        ticks
+    };
+    let seeds = counting_seeds();
+    crate::trace::reset();
+    let (traced, keygen) =
+        SigningKey::from_seeds_traced(KeyMode::Regular, seeds[0], seeds[1], seeds[2], &mut clock);
+    let one_time_key = WOTS_CHAINS as u32 * (1 + crate::params::WOTS_MAX_DIGIT);
+    assert!(crate::trace::counts().f >= (1 << LIVE_HEIGHTS[2]) * one_time_key);
+    assert_eq!(traced.public_key(), key(seeds).public_key());
+    assert_eq!(
+        (
+            keygen.secrets_ns,
+            keygen.top.leaves_ns,
+            keygen.top.merkle_ns,
+            keygen.top.pruned_ns
+        ),
+        (1, 1, 1, 1)
+    );
+
+    let message = fixture_message(1);
+    crate::trace::reset();
+    let (signature, sign) = traced.sign_traced(&message, &mut clock);
+    let counts = crate::trace::counts();
+    assert!(signature == traced.sign(&message));
+    assert!(counts.message_digests >= sign.randomizer_tries);
+    assert!(counts.digits >= sign.wots_tries.iter().sum::<u32>());
+    // Both lower trees rebuild their live one-time keys.
+    assert!(counts.f >= 2 * (1 << LIVE_HEIGHTS[0]) * one_time_key);
+    assert!(sign.randomizer_tries >= 1 && sign.wots_tries.iter().all(|&tries| tries >= 1));
+    assert_eq!((sign.randomizer_ns, sign.fors_ns, sign.paths_ns), (1, 1, 3));
+    assert_eq!(sign.wots_search_ns, [1; 3]);
+    assert_eq!(sign.wots_chains_ns, [1; 3]);
+    for tree in sign.lower_trees {
+        assert_eq!((tree.leaves_ns, tree.merkle_ns, tree.pruned_ns), (1, 1, 1));
+    }
+}
+
 #[test]
 fn digits_skip_exactly_the_leading_bit() {
     let seed = [7; N];
@@ -702,8 +749,8 @@ fn digits_skip_exactly_the_leading_bit() {
 fn key_derivation_binds_the_published_parameter_block() {
     assert_eq!(
         hex(&Sha512::digest(PARAMETER_BLOCK)),
-        "3051b200db3eff5d1829d183a981b7f6508f8c86959d553b00624b337f8f4498\
-         e7b4dcb187101ad3ee00c6288f80a52738420a54fb1181a4acf76a9cedaf1f10"
+        "37098baae7b6f8107f3a801069d7f031bb9a922adc615360d71fe2eda8d28353\
+         41992a48f998278f3dd3a5d804cc5c40aafa7497bf506830d8718fa76b875b2b"
     );
     let (first, second) = ([9; N], [10; N]);
     let mut secrets = Vec::new();
@@ -712,7 +759,7 @@ fn key_derivation_binds_the_published_parameter_block() {
         for (role, secret) in [(0, derived.0), (1, derived.1)] {
             // The HMAC key and message exactly as the specification lays them out.
             let key = [first, second].concat();
-            let mut message = b"ZPQ-SHA2-160/key/v4".to_vec();
+            let mut message = b"ZPQ-SHA2-160/key/v1".to_vec();
             message.extend([mode as u8, role]);
             message.extend(Sha512::digest(PARAMETER_BLOCK));
             assert_eq!((key.len(), message.len()), (40, 85));
@@ -806,7 +853,7 @@ fn message_hashes_follow_the_specified_layout() {
     let randomizer = [0xa5; N];
     for message in [&b""[..], b"short", &[0x77; 48], &[0x77; 300]] {
         let inner_input = [
-            b"ZPQ-SHA2-160/FORS/v4",
+            b"ZPQ-SHA2-160/FORS/v1",
             &randomizer[..],
             &public_key[..],
             message,
@@ -840,6 +887,25 @@ fn message_hashes_follow_the_specified_layout() {
     }
 }
 
+#[test]
+fn direct_digit_search_matches_the_reference_digits() {
+    let hashes = Hashes::<Signer>::new(&[0x5a; N]);
+    for (layer, index, fill) in [(0, 3, 0x11), (1, 200, 0x7e), (2, 65_535, 0xc4)] {
+        let key = Position::new(layer, index);
+        let message = core::array::from_fn(|i| fill ^ (i as u8).wrapping_mul(13));
+        let mut search = wots::DigitSearch::new(&hashes.pk_seed, key, &message);
+        for counter in 0..3_000u32 {
+            let counter = counter.to_be_bytes();
+            let (clear, digits) = wots::digits(&hashes, key, &message, &counter);
+            let (direct_clear, sum, words) = search.try_counter(&counter);
+            assert_eq!(
+                (direct_clear, sum, wots::digits_from_words(&words)),
+                (clear, wots::digit_sum(&digits), digits)
+            );
+        }
+    }
+}
+
 /// Parallel signing must produce the exact same bytes and smallest one-time counters as serial
 /// signing across worker counts and key modes.
 #[cfg(feature = "std")]
@@ -865,6 +931,60 @@ fn parallel_signing_matches_serial_across_worker_counts() {
                     "{mode:?} message {number} workers {workers}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn long_hash_core_matches_sha512() {
+    use crate::backend::{Sha512Core, State};
+    let input: Vec<u8> = (0..600u32).map(|i| (i * 7 + 3) as u8).collect();
+    for length in 0..=input.len() {
+        // Feed the input in two uneven parts so every buffer boundary is crossed.
+        let (first, second) = input[..length].split_at(length / 3);
+        let mut core = Sha512Core::new();
+        core.update(first);
+        core.update(second);
+        assert_eq!(
+            core.finish()[..],
+            Sha512::digest(&input[..length])[..],
+            "length {length}"
+        );
+    }
+}
+
+#[test]
+fn compact_sha512_matches_sha2() {
+    use sha2::digest::generic_array::GenericArray;
+    let mut ours = [0x0123_4567_89ab_cdef_u64; 8];
+    let mut theirs = ours;
+    for round in 0..200u32 {
+        let block: [u8; 128] = core::array::from_fn(|i| (i as u32 * 31 + round * 17) as u8);
+        crate::sha512::compress(&mut ours, &block);
+        sha2::compress512(
+            &mut theirs,
+            core::slice::from_ref(GenericArray::from_slice(&block)),
+        );
+        assert_eq!(ours, theirs, "round {round}");
+    }
+}
+
+#[test]
+fn signer_hmac_matches_the_hmac_crate() {
+    use crate::backend::{Hmac as SignerHmac, Sha512Core};
+    for key_len in [0usize, 20, 40, 127, 128, 129, 300] {
+        let key: Vec<u8> = (0..key_len).map(|i| (i * 7 + 1) as u8).collect();
+        for message_len in [0usize, 1, 111, 112, 128, 300] {
+            let message: Vec<u8> = (0..message_len).map(|i| (i * 13 + 5) as u8).collect();
+            let mut ours = SignerHmac::<Sha512Core>::new(&key);
+            ours.update(&message);
+            let mut theirs = Hmac::<Sha512>::new_from_slice(&key).unwrap();
+            theirs.update(&message);
+            assert_eq!(
+                ours.finalize()[..],
+                theirs.finalize().into_bytes()[..],
+                "key {key_len}, message {message_len}"
+            );
         }
     }
 }
