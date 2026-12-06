@@ -23,11 +23,13 @@ As a library, `zpq_sha2_160::verify(public_key, message, signature) -> bool` tak
 ```rust
 use zpq_sha2_160::{KeyMode, SigningKey};
 
-let (sk_seed, sk_prf, pk_seed) = ([1; 20], [2; 20], [3; 20]); // Public example only.
-let key = SigningKey::from_seeds(KeyMode::Regular, sk_seed, sk_prf, pk_seed);
+let (first_secret, second_secret, pk_seed) = ([1; 20], [2; 20], [3; 20]); // Public example only.
+let key = SigningKey::from_seeds(KeyMode::Regular, first_secret, second_secret, pk_seed);
 let signature = key.sign(b"message");
 assert!(zpq_sha2_160::verify(&key.public_key(), b"message", &signature));
 ```
+
+`from_seeds` uses both `first_secret` and `second_secret` to derive each of `SK.seed` and `SK.prf` for the selected mode. It uses `pk_seed` directly as the public seed.
 
 The default Rust verifier uses `ring` for SHA-256 and SHA-512. Building it requires a C toolchain for the target. For verification alone, enable `ring-verifier` with default features disabled. Disabling all features selects the portable RustCrypto verifier. The reference signer uses RustCrypto in every configuration.
 
