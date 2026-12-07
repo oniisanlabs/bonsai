@@ -10,12 +10,11 @@ ledger_device_sdk = { version = "=1.42.2", features = ["io_new", "nano_nbgl"] }
 hybrid-array = { version = "0.3", features = ["extra-sizes"] }
 typenum = "1"
 zerocopy = { version = "0.7.34", features = ["derive"] }
-sha2 = { version = "0.10", default-features = false }
-hmac = "0.12"
+blake2 = { version = "0.10.6", default-features = false }
 
 [features]
 # Replace the fixture commands with the Keystone bench port (src/scheme/bench.rs).
-bench = ["ledger_device_sdk/sys", "sha2/compress"]
+bench = []
 
 [package.metadata.ledger]
 name = "ZPQ 7812 Test"

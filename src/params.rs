@@ -1,4 +1,4 @@
-//! Parameters of ZPQ-SHA2-160. Every size below follows from these.
+//! Parameters of ZPQ-B2SB-160. Every size below follows from these.
 
 /// Bytes in a tree node, a secret value and each half of the public key.
 pub const N: usize = 20;
@@ -62,22 +62,28 @@ pub const SIGNATURE_BYTES: usize =
 
 /// Label of the message hash. It opens the first stage of the message digest and follows the
 /// public seed in the randomizer derivation.
-pub(crate) const MESSAGE_LABEL: &[u8] = b"ZPQ-SHA2-160/FORS/v1";
+pub(crate) const MESSAGE_LABEL: &[u8] = b"ZPQ-B2SB-160/FORS/v1";
 /// Label of the second stage of the message digest. A label of its own keeps the two stages
 /// apart whatever the message length.
-pub(crate) const DIGEST_LABEL: &[u8] = b"ZPQ-SHA2-160/DGST/v1";
+pub(crate) const DIGEST_LABEL: &[u8] = b"ZPQ-B2SB-160/DGST/v1";
 /// Label hashed when deriving one-time-signature digits.
-pub(crate) const WOTS_LABEL: &[u8] = b"ZPQ-SHA2-160/WOTS/v1";
+pub(crate) const WOTS_LABEL: &[u8] = b"ZPQ-B2SB-160/WOTS/v1";
 /// Label of the derived right siblings that stand in for a regular key's omitted subtrees.
-pub(crate) const PRUNED_NODE_LABEL: &[u8] = b"ZPQ-SHA2-160/pruned-node/v1";
-/// Label of the secret seed derivation. Its version must change with any change to the
+pub(crate) const PRUNED_NODE_LABEL: &[u8] = b"ZPQ-B2SB-160/pruned-node/v1";
+/// Label of the secret seed derivation. After release, change its version for changes to the
 /// construction that [`PARAMETER_BLOCK`] does not describe, such as the hash functions, the
 /// address layout or how digits are read.
 #[cfg_attr(not(feature = "sign"), allow(dead_code))]
-pub(crate) const KEY_LABEL: &[u8] = b"ZPQ-SHA2-160/key/v1";
+pub(crate) const KEY_LABEL: &[u8] = b"ZPQ-B2SB-160/key/v1";
 
-/// The labels in [`PARAMETER_BLOCK`], in order.
-const PARAMETER_LABELS: [&[u8]; 4] = [MESSAGE_LABEL, DIGEST_LABEL, WOTS_LABEL, PRUNED_NODE_LABEL];
+/// The scheme labels and parent hash name in [`PARAMETER_BLOCK`], in order.
+const PARAMETER_LABELS: [&[u8]; 5] = [
+    MESSAGE_LABEL,
+    DIGEST_LABEL,
+    WOTS_LABEL,
+    PRUNED_NODE_LABEL,
+    b"BLAKE2s-256",
+];
 /// Integers in [`PARAMETER_BLOCK`]: five, then two per layer, then five.
 const PARAMETER_INTEGERS: usize = 5 + 2 * HEIGHTS.len() + 5;
 /// Bytes of [`PARAMETER_BLOCK`].
@@ -157,10 +163,11 @@ const PUBLISHED_PARAMETER_BLOCK: &[u8; PARAMETER_BLOCK_BYTES] = b"\
     \x00\x00\x00\xe8\
     \x00\x00\x00\x01\
     \x00\x00\x00\x04\
-    \x00\x00\x00\x14ZPQ-SHA2-160/FORS/v1\
-    \x00\x00\x00\x14ZPQ-SHA2-160/DGST/v1\
-    \x00\x00\x00\x14ZPQ-SHA2-160/WOTS/v1\
-    \x00\x00\x00\x1bZPQ-SHA2-160/pruned-node/v1";
+    \x00\x00\x00\x14ZPQ-B2SB-160/FORS/v1\
+    \x00\x00\x00\x14ZPQ-B2SB-160/DGST/v1\
+    \x00\x00\x00\x14ZPQ-B2SB-160/WOTS/v1\
+    \x00\x00\x00\x1bZPQ-B2SB-160/pruned-node/v1\
+    \x00\x00\x00\x0bBLAKE2s-256";
 
 struct BlockWriter {
     bytes: [u8; PARAMETER_BLOCK_BYTES],
@@ -202,6 +209,6 @@ const _: () = {
     assert!(PRUNED_POSITION_BITS == 0xFE00_8080);
     assert!(WOTS_DIGIT_SUM <= WOTS_CHAINS as u32 * WOTS_MAX_DIGIT);
     assert!(SIGNATURE_BYTES == 7812);
-    // The message digest is one SHA-512 output.
+    // The message digest is one BLAKE2b-512 output.
     assert!(FORS_TREES * FORS_HEIGHT + GRIND_BITS + TOTAL_HEIGHT <= 512);
 };

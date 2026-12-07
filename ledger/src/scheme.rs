@@ -1,14 +1,17 @@
-//! ZPQ-SHA2-160 streaming signature generation for the public Ledger fixture.
+//! ZPQ-B2SB-160 streaming signature generation for the public Ledger fixture.
 use crate::address::{Address, ForsTree, WotsHash};
+use blake2::{digest::Mac, Blake2bMac512};
+use blake2::{
+    digest::{consts::U64, core_api::UpdateCore},
+    Blake2b512, Blake2bCore, Blake2s256, Digest,
+};
 use core::ops::Range;
-use hmac::{Hmac, Mac};
 use hybrid_array::Array;
-use lean::{FWords, Prefix256, TWords};
-use sha2::{Digest, Sha256, Sha512};
-use typenum::{U18, U20, U53};
+use typenum::{U18, U20};
 #[cfg(feature = "bench")]
 pub mod bench;
-mod lean;
+mod cache_tag;
+mod fast;
 mod lower_cache;
 pub const N: usize = 20;
 type Node = Array<u8, U20>;
@@ -38,13 +41,13 @@ const WOTS_BYTES: usize = WOTS_COUNTER_BYTES + WOTS_CHAINS * N;
 /// Bytes of every message the fixture signs.
 const MESSAGE_BYTES: usize = 36;
 pub const MAX_PIECE_BYTES: usize = WOTS_BYTES;
-const MESSAGE_LABEL: &[u8] = b"ZPQ-SHA2-160/FORS/v1";
-const DIGEST_LABEL: &[u8] = b"ZPQ-SHA2-160/DGST/v1";
-const WOTS_LABEL: &[u8] = b"ZPQ-SHA2-160/WOTS/v1";
-const PRUNED_NODE_LABEL: &[u8] = b"ZPQ-SHA2-160/pruned-node/v1";
-/// Label of the secret seed derivation. Its version changes with any change to the
+const MESSAGE_LABEL: &[u8] = b"ZPQ-B2SB-160/FORS/v1";
+const DIGEST_LABEL: &[u8] = b"ZPQ-B2SB-160/DGST/v1";
+const WOTS_LABEL: &[u8] = b"ZPQ-B2SB-160/WOTS/v1";
+const PRUNED_NODE_LABEL: &[u8] = b"ZPQ-B2SB-160/pruned-node/v1";
+/// Label of the secret seed derivation. After release, change its version for changes to the
 /// construction that [`PARAMETER_BLOCK`] does not describe.
-const KEY_LABEL: &[u8] = b"ZPQ-SHA2-160/key/v1";
+const KEY_LABEL: &[u8] = b"ZPQ-B2SB-160/key/v1";
 
 /// Position bits a randomizer must leave zero: in each layer, the bits that would select a
 /// leaf outside the live subtree.
@@ -74,8 +77,14 @@ const _: () = {
     assert!(PRUNED_POSITION_BITS == 0xFE00_8080);
 };
 
-/// The labels in [`PARAMETER_BLOCK`], in order.
-const PARAMETER_LABELS: [&[u8]; 4] = [MESSAGE_LABEL, DIGEST_LABEL, WOTS_LABEL, PRUNED_NODE_LABEL];
+/// The scheme labels and parent hash name in [`PARAMETER_BLOCK`], in order.
+const PARAMETER_LABELS: [&[u8]; 5] = [
+    MESSAGE_LABEL,
+    DIGEST_LABEL,
+    WOTS_LABEL,
+    PRUNED_NODE_LABEL,
+    b"BLAKE2s-256",
+];
 const PARAMETER_BLOCK_BYTES: usize = {
     let mut bytes = 4 * (5 + 2 * HEIGHTS.len() + 5);
     let mut label = 0;
@@ -143,10 +152,11 @@ const PUBLISHED_PARAMETER_BLOCK: &[u8; PARAMETER_BLOCK_BYTES] = b"\
     \x00\x00\x00\xe8\
     \x00\x00\x00\x01\
     \x00\x00\x00\x04\
-    \x00\x00\x00\x14ZPQ-SHA2-160/FORS/v1\
-    \x00\x00\x00\x14ZPQ-SHA2-160/DGST/v1\
-    \x00\x00\x00\x14ZPQ-SHA2-160/WOTS/v1\
-    \x00\x00\x00\x1bZPQ-SHA2-160/pruned-node/v1";
+    \x00\x00\x00\x14ZPQ-B2SB-160/FORS/v1\
+    \x00\x00\x00\x14ZPQ-B2SB-160/DGST/v1\
+    \x00\x00\x00\x14ZPQ-B2SB-160/WOTS/v1\
+    \x00\x00\x00\x1bZPQ-B2SB-160/pruned-node/v1\
+    \x00\x00\x00\x0bBLAKE2s-256";
 
 struct BlockWriter {
     bytes: [u8; PARAMETER_BLOCK_BYTES],
@@ -190,195 +200,111 @@ fn wots_digits(digest: &[u8]) -> [u32; WOTS_CHAINS] {
     })
 }
 
-/// The tree hashes of one key. F is SHA-256 and H and T are SHA-512, each over the public seed
-/// padded to a block, then an address and nodes. The seed block is compressed once, here, and
-/// the rest runs on word blocks through [`lean`].
+/// The seed is never the final block because every call appends an address.
 struct TreeHash {
-    /// The SHA-256 state after the seed block.
-    short: [u32; 8],
-    /// The SHA-512 state after the seed block.
-    long: [u64; 8],
+    short: fast::Short,
+    long: Blake2bCore<U64>,
 }
-
 impl TreeHash {
-    fn new(seed: &[u8; N]) -> Self {
+    fn new(pk_seed: &[u8; N]) -> Self {
+        Self::with_short(pk_seed, fast::Short::thumb(pk_seed))
+    }
+
+    fn with_short(pk_seed: &[u8; N], short: fast::Short) -> Self {
         let mut padded = [0; 128];
-        padded[..N].copy_from_slice(seed);
-        let (mut short, mut long) = (lean::SHA256_IV, lean::SHA512_IV);
-        lean::compress256(
-            &mut short,
-            &lean::be32(padded[..64].try_into().unwrap()),
-            &mut [0; 64],
-        );
-        lean::compress512(&mut long, &lean::be64(&padded), &mut [0; 80]);
+        padded[..N].copy_from_slice(pk_seed);
+        let mut long = Blake2bCore::<U64>::default();
+        long.update_blocks(&[padded.into()]);
         Self { short, long }
     }
 
-    /// F over a block of words, with `w` as schedule scratch.
-    fn f(&self, block: &FWords, w: &mut [u32; 64]) -> [u32; 5] {
-        let mut state = self.short;
-        lean::compress256(&mut state, &block.0, w);
-        lean::f_output(&state)
+    fn f(&self, address: &impl Address, value: &Node) -> Node {
+        Array(self.short.hash(&address.compressed().0, &value.0))
+    }
+    fn h(&self, address: &impl Address, left: &Node, right: &Node) -> Node {
+        Array(
+            self.short
+                .hash(&address.compressed().0, [left.0, right.0].as_flattened()),
+        )
     }
 
-    /// F at each step of `steps` along chain `chain`, from `value`, with `w` as schedule
-    /// scratch. Each step writes its number and the previous output into `block`, a chain
-    /// address. Chain and step numbers stay below 2^16, so the block's first five words hold
-    /// only address bytes and one [`Prefix256`] serves every step.
-    fn chain(
-        &self,
-        block: &mut FWords,
-        chain: u32,
-        mut value: [u32; 5],
-        steps: Range<u32>,
-        w: &mut [u32; 64],
-    ) -> [u32; 5] {
-        block.set(chain, steps.start, &value);
-        let prefix = Prefix256::new(&self.short, &block.0);
-        for step in steps {
-            block.set(chain, step, &value);
-            value = lean::f_output(&prefix.compress(&block.0, w));
-        }
-        value
+    fn t(&self, address: &impl Address, nodes: &[u8]) -> Node {
+        let digest = Blake2b512::from_core(self.long.clone())
+            .chain_update(address.compressed())
+            .chain_update(nodes)
+            .finalize();
+        Array(digest[..N].try_into().unwrap())
+    }
+    /// The secret start of chain `chain` of the one-time key at `address`.
+    fn wots_secret(&self, address: &WotsHash, chain: u32, sk_seed: &Node) -> Node {
+        let mut secret = address.prf_adrs();
+        secret.chain_adrs.set(chain);
+        self.f(&secret, sk_seed)
     }
 
-    /// H over a two-node block of words, with `w` as schedule scratch.
-    fn h(&self, block: &TWords, w: &mut [u64; 80]) -> [u32; 5] {
-        let mut state = self.long;
-        lean::compress512(&mut state, &block.0, w);
-        lean::t_output(&state)
+    /// F at each step of `steps` along chain `chain` of the one-time key at `address`, from
+    /// `value`.
+    fn chain(&self, address: &WotsHash, chain: u32, value: Node, steps: Range<u32>) -> Node {
+        let mut address = address.clone();
+        address.chain_adrs.set(chain);
+        steps.fold(value, |value, step| {
+            address.hash_adrs.set(step);
+            self.f(&address, &value)
+        })
     }
 
-    /// T: the hash of `nodes` at `address`, streamed through 128-byte blocks.
-    fn t(&self, address: &impl Address, nodes: &[Node]) -> Node {
-        let (mut state, mut w) = (self.long, [0; 80]);
-        let mut block = [0; 128];
-        block[..22].copy_from_slice(&address.compressed());
-        let mut len = 22;
-        for node in nodes {
-            let mut rest = &node[..];
-            while !rest.is_empty() {
-                let take = rest.len().min(128 - len);
-                block[len..len + take].copy_from_slice(&rest[..take]);
-                (len, rest) = (len + take, &rest[take..]);
-                if len == 128 {
-                    lean::compress512(&mut state, &lean::be64(&block), &mut w);
-                    len = 0;
-                }
-            }
+    /// The public leaf of the one-time key at `address`: its chain ends hashed together.
+    fn wots_public_key(&self, address: &WotsHash, sk_seed: &Node) -> Node {
+        let mut ends = [0; WOTS_CHAINS * N];
+        for (chain, end) in (0..).zip(ends.chunks_exact_mut(N)) {
+            let secret = self.wots_secret(address, chain, sk_seed);
+            end.copy_from_slice(&self.chain(address, chain, secret, 0..WOTS_STEPS));
         }
-        // The pad byte, then the bit length of the seed block and the input, in the last block.
-        block[len..].fill(0);
-        block[len] = 0x80;
-        if len + 17 > 128 {
-            lean::compress512(&mut state, &lean::be64(&block), &mut w);
-            block = [0; 128];
-        }
-        let bits = (128 + 22 + nodes.len() * N) * 8;
-        block[112..].copy_from_slice(&(bits as u128).to_be_bytes());
-        lean::compress512(&mut state, &lean::be64(&block), &mut w);
-        Array(lean::words_node(&lean::t_output(&state)))
+        self.t(&address.pk_adrs(), &ends)
     }
 }
 
-/// The randomizer digest's first stage for an `M`-byte message: label, randomizer, public
-/// seed, root, message. It fits in one block, but its length spills into a second.
-struct FirstStage<const M: usize>;
-
-impl<const M: usize> FirstStage<M> {
-    const BYTES: usize = MESSAGE_LABEL.len() + 3 * N + M;
-    /// The fixed schedule of the block holding only the stage's length.
-    const LENGTH_ROUNDS: [u64; 80] = {
-        assert!(Self::BYTES < 128 && Self::BYTES + 17 > 128);
-        lean::padding_rounds(false, Self::BYTES as u16)
-    };
-}
-
-/// The fixed schedule of the digest's second-stage padding block. The stage is exactly one
-/// block: label, randomizer, public seed, first stage, four zeros.
-static SECOND_STAGE_PADDING: [u64; 80] = {
-    assert!(DIGEST_LABEL.len() + 2 * N + 64 + 4 == 128);
-    lean::padding_rounds(true, 128)
-};
-
-/// Tries randomizer counters from zero until the message digest puts the signature in the live
-/// subtrees, as the reference signer does. Returns the randomizer, the first 31 digest bytes and
-/// how many counters were tried. The HMAC key blocks are hashed once, and each try compresses
-/// one block for each HMAC half and two for each digest stage, the second from a fixed schedule.
-fn find_randomizer<const M: usize>(
+/// Search from zero for a position in the live subtrees.
+fn find_randomizer(
     sk_prf: &[u8; N],
     pk_seed: &[u8; N],
     root: &[u8; N],
-    message: &[u8; M],
+    message: &[u8],
 ) -> Option<([u8; N], [u8; 31], u32)> {
-    let mut w = [0; 80];
-    let mut key_state = |pad: u8| {
-        let mut block = [pad; 128];
-        for (byte, key) in block.iter_mut().zip(sk_prf) {
-            *byte ^= key;
-        }
-        let mut state = lean::SHA512_IV;
-        lean::compress512(&mut state, &lean::be64(&block), &mut w);
-        state
-    };
-    let (inner, outer) = (key_state(0x36), key_state(0x5c));
-    // The HMAC message after the key block: public seed, label, message, counter.
-    let counter_at = N + MESSAGE_LABEL.len() + M;
-    const { assert!(N + MESSAGE_LABEL.len() + M + 4 + 17 <= 128) };
-    let mut candidate = [0; 128];
-    candidate[..N].copy_from_slice(pk_seed);
-    candidate[N..N + MESSAGE_LABEL.len()].copy_from_slice(MESSAGE_LABEL);
-    candidate[N + MESSAGE_LABEL.len()..counter_at].copy_from_slice(message);
-    candidate[counter_at + 4] = 0x80;
-    candidate[112..].copy_from_slice(&(((128 + counter_at + 4) * 8) as u128).to_be_bytes());
-    let mut tag = [0; 128];
-    tag[64] = 0x80;
-    tag[112..].copy_from_slice(&(((128 + 64) * 8) as u128).to_be_bytes());
-    let label = MESSAGE_LABEL.len();
-    let mut first = [0; 128];
-    first[..label].copy_from_slice(MESSAGE_LABEL);
-    first[label + N..label + 2 * N].copy_from_slice(pk_seed);
-    first[label + 2 * N..label + 3 * N].copy_from_slice(root);
-    first[label + 3 * N..FirstStage::<M>::BYTES].copy_from_slice(message);
-    first[FirstStage::<M>::BYTES] = 0x80;
-    let mut second = [0; 128];
-    second[..label].copy_from_slice(DIGEST_LABEL);
-    second[label + N..label + 2 * N].copy_from_slice(pk_seed);
+    let mut mac = Blake2bMac512::new_from_slice(sk_prf).unwrap();
+    mac.update(pk_seed);
+    mac.update(MESSAGE_LABEL);
+    mac.update(message);
     let fors_bits = FORS_TREES * FORS_HEIGHT as usize;
-    for counter in 0..=u32::MAX {
-        candidate[counter_at..counter_at + 4].copy_from_slice(&counter.to_be_bytes());
-        let mut state = inner;
-        lean::compress512(&mut state, &lean::be64(&candidate), &mut w);
-        for (bytes, word) in tag.chunks_exact_mut(8).zip(state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        let mut state = outer;
-        lean::compress512(&mut state, &lean::be64(&tag), &mut w);
-        let randomizer = lean::words_node(&lean::t_output(&state));
-        first[label..label + N].copy_from_slice(&randomizer);
-        second[label..label + N].copy_from_slice(&randomizer);
-        let mut state = lean::SHA512_IV;
-        lean::compress512(&mut state, &lean::be64(&first), &mut w);
-        lean::finish512(&mut state, &FirstStage::<M>::LENGTH_ROUNDS);
-        let stage = &mut second[label + 2 * N..label + 2 * N + 64];
-        for (bytes, word) in stage.chunks_exact_mut(8).zip(state) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-        let mut state = lean::SHA512_IV;
-        lean::compress512(&mut state, &lean::be64(&second), &mut w);
-        lean::finish512(&mut state, &SECOND_STAGE_PADDING);
-        let mut digest = [0; 31];
-        for (bytes, word) in digest.chunks_mut(8).zip(state) {
-            bytes.copy_from_slice(&word.to_be_bytes()[..bytes.len()]);
-        }
-        if bits(&digest, fors_bits, TOTAL_HEIGHT as usize) & PRUNED_POSITION_BITS == 0 {
-            return Some((randomizer, digest, counter + 1));
-        }
-    }
-    None
+    (0..=u32::MAX).find_map(|counter| {
+        let tag = mac.clone().chain_update(counter.to_be_bytes()).finalize();
+        let randomizer: [u8; N] = tag.into_bytes()[..N].try_into().unwrap();
+        let inner = Blake2b512::new()
+            .chain_update(MESSAGE_LABEL)
+            .chain_update(randomizer)
+            .chain_update(pk_seed)
+            .chain_update(root)
+            .chain_update(message)
+            .finalize();
+        let digest = Blake2b512::new()
+            .chain_update(DIGEST_LABEL)
+            .chain_update(randomizer)
+            .chain_update(pk_seed)
+            .chain_update(inner)
+            .chain_update([0; 4])
+            .finalize();
+        let position = bits(&digest, fors_bits, TOTAL_HEIGHT as usize);
+        (position & PRUNED_POSITION_BITS == 0).then(|| {
+            (
+                randomizer,
+                digest[..31].try_into().unwrap(),
+                counter.saturating_add(1),
+            )
+        })
+    })
 }
 
-/// Experimental signer state bound to a seed and its computed public root. Only
+/// Signer state bound to a seed and its computed public root. Only
 /// [`KeySetup::finish`] makes one, so a key always has its root.
 pub struct Key {
     sk_seed: Node,
@@ -413,17 +339,12 @@ pub struct KeySetup {
     next_leaf: u32,
 }
 
-/// SK.seed and SK.prf of a regular key. The HMAC key is both secret inputs, first then second,
-/// so changing either changes both secrets. The message is the key label, regular mode (0),
-/// the secret role (0 for tree secrets, 1 for randomizers), then the SHA-512 hash of the
-/// parameter block.
-fn regular_seeds(first: &[u8; N], second: &[u8; N]) -> (Node, Node) {
-    let mut key = [0; 2 * N];
-    key[..N].copy_from_slice(first);
-    key[N..].copy_from_slice(second);
-    let parameters = Sha512::digest(PARAMETER_BLOCK);
+/// Both regular-mode seeds use the full 40-byte secret. The role byte separates
+/// tree secrets from randomizers and pruned siblings.
+fn regular_seeds(mut key: [u8; 2 * N]) -> (Node, Node) {
+    let parameters = Blake2b512::digest(PARAMETER_BLOCK);
     let derive = |role: u8| {
-        let mut h = Hmac::<Sha512>::new_from_slice(&key).unwrap();
+        let mut h = Blake2bMac512::new_from_slice(&key).unwrap();
         h.update(KEY_LABEL);
         h.update(&[0, role]);
         h.update(&parameters);
@@ -437,8 +358,8 @@ fn regular_seeds(first: &[u8; N], second: &[u8; N]) -> (Node, Node) {
 }
 
 impl KeySetup {
-    pub fn new(sk_seed: [u8; N], sk_prf: [u8; N], pk_seed: [u8; N]) -> Self {
-        let (sk_seed, sk_prf) = regular_seeds(&sk_seed, &sk_prf);
+    pub fn new(secret: [u8; 2 * N], pk_seed: [u8; N]) -> Self {
+        let (sk_seed, sk_prf) = regular_seeds(secret);
         Self {
             key: Key {
                 sk_seed,
@@ -516,7 +437,7 @@ impl Key {
         let mut address = tree.tree_adrs();
         address.tree_height.set(height as u32);
         address.tree_index.set(1);
-        let mut mac = Hmac::<Sha512>::new_from_slice(&self.sk_prf).unwrap();
+        let mut mac = Blake2bMac512::new_from_slice(&self.sk_prf).unwrap();
         mac.update(&self.pk_seed);
         mac.update(PRUNED_NODE_LABEL);
         mac.update(&address.compressed());
@@ -568,94 +489,48 @@ impl Key {
     }
 
     /// The public leaf of the one-time key at `address`: its 53 chain ends hashed together.
-    /// All secrets come first, each in its chain end's slot, so the plain and the prefix
-    /// SHA-256 code take turns in the instruction cache once per key, not once per chain.
     fn wots_public_key(&self, address: &WotsHash) -> Node {
-        let sk_seed = lean::node_words(&self.sk_seed.0);
-        let mut secrets = FWords::new(&address.prf_adrs().compressed().0);
-        let mut steps = FWords::new(&address.compressed().0);
-        let mut w = [0; 64];
-        let mut ends = Array::<Node, U53>::default();
-        for (chain, end) in (0..).zip(ends.iter_mut()) {
-            secrets.set(chain, 0, &sk_seed);
-            *end = Array(lean::words_node(&self.hash.f(&secrets, &mut w)));
-        }
-        for (chain, end) in (0..).zip(ends.iter_mut()) {
-            let secret = lean::node_words(&end.0);
-            let value = self
-                .hash
-                .chain(&mut steps, chain, secret, 0..WOTS_STEPS, &mut w);
-            *end = Array(lean::words_node(&value));
-        }
-        self.hash.t(&address.pk_adrs(), &ends)
+        self.hash.wots_public_key(address, &self.sk_seed)
     }
 
-    /// Writes the one-time signature of `message` and returns the key's public leaf.
+    /// Emit each chain value at its digit and finish the chain to recover the public leaf.
     fn wots_sign(&self, address: &WotsHash, message: &Node, out: &mut [u8]) -> Option<Node> {
-        let mut w = [0; 64];
-        let (counter, digits) = self.digit_search(address, message, &mut w)?;
+        let (counter, digits) = self.digit_search(address, message)?;
         out[..WOTS_COUNTER_BYTES].copy_from_slice(&counter.to_be_bytes());
-        let sk_seed = lean::node_words(&self.sk_seed.0);
-        let mut secrets = FWords::new(&address.prf_adrs().compressed().0);
-        let mut steps = FWords::new(&address.compressed().0);
-        let mut ends = Array::<Node, U53>::default();
-        let values = out[WOTS_COUNTER_BYTES..WOTS_BYTES].chunks_exact_mut(N);
-        for ((chain, end), slot) in (0..).zip(ends.iter_mut()).zip(values) {
-            secrets.set(chain, 0, &sk_seed);
-            let secret = self.hash.f(&secrets, &mut w);
-            let digit = digits[chain as usize];
-            let value = self.hash.chain(&mut steps, chain, secret, 0..digit, &mut w);
-            slot.copy_from_slice(&lean::words_node(&value));
-            let value = self
-                .hash
-                .chain(&mut steps, chain, value, digit..WOTS_STEPS, &mut w);
-            *end = Array(lean::words_node(&value));
+        let mut ends = [0; WOTS_CHAINS * N];
+        for (chain, ((slot, end), digit)) in (0..).zip(
+            out[WOTS_COUNTER_BYTES..]
+                .chunks_exact_mut(N)
+                .zip(ends.chunks_exact_mut(N))
+                .zip(digits),
+        ) {
+            let secret = self.hash.wots_secret(address, chain, &self.sk_seed);
+            let value = self.hash.chain(address, chain, secret, 0..digit);
+            slot.copy_from_slice(&value);
+            end.copy_from_slice(&self.hash.chain(address, chain, value, digit..WOTS_STEPS));
         }
         Some(self.hash.t(&address.pk_adrs(), &ends))
     }
 
-    /// The smallest counter whose digit hash of `message` at `address` has a clear leading bit
-    /// and digits that add up to the required sum, with those digits; about one in 4,140
-    /// qualifies. The 86-byte input spans two blocks and only the second holds the counter, so
-    /// the first is compressed once.
     fn digit_search(
         &self,
         address: &WotsHash,
         message: &Node,
-        w: &mut [u32; 64],
     ) -> Option<(u32, [u32; WOTS_CHAINS])> {
-        const { assert!(WOTS_LABEL.len() + N + 22 + N + WOTS_COUNTER_BYTES == 86) };
-        let mut first = [0; 64];
-        first[..20].copy_from_slice(WOTS_LABEL);
-        first[20..40].copy_from_slice(&self.pk_seed);
-        first[40..62].copy_from_slice(&address.compressed());
-        first[62..].copy_from_slice(&message[..2]);
-        let mut start = lean::SHA256_IV;
-        lean::compress256(&mut start, &lean::be32(&first), w);
-        let mut last = [0; 64];
-        last[..18].copy_from_slice(&message[2..]);
-        last[22] = 0x80;
-        last[56..].copy_from_slice(&(86u64 * 8).to_be_bytes());
-        let mut words = lean::be32(&last);
-        // The counter's high half ends word 4 and its low half starts word 5, so one prefix
-        // serves each run of 2^16 counters.
-        let mut rounds = Prefix256::new(&start, &words);
-        for counter in 0..=u32::MAX {
-            words[4] = (words[4] & 0xffff_0000) | (counter >> 16);
-            words[5] = (counter << 16) | 0x8000;
-            if counter != 0 && counter & 0xffff == 0 {
-                rounds = Prefix256::new(&start, &words);
-            }
-            let hash = lean::words_node(&lean::f_output(&rounds.compress(&words, w)));
-            if hash[0] & 0x80 != 0 {
-                continue;
-            }
+        let prefix = Blake2s256::new()
+            .chain_update(WOTS_LABEL)
+            .chain_update(&self.pk_seed)
+            .chain_update(address.compressed())
+            .chain_update(message);
+        (0..=u32::MAX).find_map(|counter| {
+            let hash = prefix
+                .clone()
+                .chain_update(counter.to_be_bytes())
+                .finalize();
             let digits = wots_digits(&hash);
-            if digits.iter().sum::<u32>() == WOTS_DIGIT_SUM {
-                return Some((counter, digits));
-            }
-        }
-        None
+            (hash[0] & 0x80 == 0 && digits.iter().sum::<u32>() == WOTS_DIGIT_SUM)
+                .then_some((counter, digits))
+        })
     }
 
     fn xmss_node(&self, address: &WotsHash, height: u32, index: u32) -> Node {
@@ -680,14 +555,10 @@ impl Key {
         left: &Node,
         right: &Node,
     ) -> Node {
-        let mut block = TWords::new(&address.tree_adrs().compressed().0);
-        block.set(
-            height,
-            index,
-            &lean::node_words(&left.0),
-            &lean::node_words(&right.0),
-        );
-        Array(lean::words_node(&self.hash.h(&block, &mut [0; 80])))
+        let mut parent = address.tree_adrs();
+        parent.tree_height.set(height);
+        parent.tree_index.set(index);
+        self.hash.h(&parent, left, right)
     }
 
     fn join(
@@ -784,34 +655,26 @@ impl Stream {
         let tree_index = self.address >> bottom_height;
         let leaf_index = self.address & ((1 << bottom_height) - 1);
         let address = ForsTree::new(tree_index.into(), leaf_index);
-        let (hash, sk_seed) = (&key.hash, lean::node_words(&key.sk_seed.0));
-        let mut secrets = FWords::new(&address.prf_adrs().compressed().0);
-        let mut leaves = FWords::new(&address.compressed().0);
-        let mut parents = TWords::new(&address.compressed().0);
-        // FORS indices stay below 2^16, so every secret block has the same first five words,
-        // and so does every leaf block. Each prefix starts from the block of the first index.
-        // The seed in the leaf block is a placeholder that the loop overwrites before hashing.
-        secrets.set(0, first, &sk_seed);
-        leaves.set(0, first, &sk_seed);
-        let secret_rounds = Prefix256::new(&hash.short, &secrets.0);
-        let leaf_rounds = Prefix256::new(&hash.short, &leaves.0);
-        let (mut w256, mut w512) = ([0; 64], [0; 80]);
+        let hash = &key.hash;
+        let mut secrets = address.prf_adrs();
+        let mut leaves = address.clone();
+        let mut parents = address.clone();
         let (secret_out, path) = out.split_at_mut(N);
-        let mut stack = [[0; 5]; FORS_HEIGHT as usize + 1];
+        let mut stack = [Node::default(); FORS_HEIGHT as usize + 1];
         let mut depth = 0;
         for i in 0..1 << FORS_HEIGHT {
-            secrets.set(0, first + i, &sk_seed);
-            let secret = lean::f_output(&secret_rounds.compress(&secrets.0, &mut w256));
+            secrets.tree_index.set(first + i);
+            let secret = hash.f(&secrets, &key.sk_seed);
             if i == leaf {
-                secret_out.copy_from_slice(&lean::words_node(&secret));
+                secret_out.copy_from_slice(&secret);
             }
-            leaves.set(0, first + i, &secret);
-            let mut node = lean::f_output(&leaf_rounds.compress(&leaves.0, &mut w256));
+            leaves.tree_index.set(first + i);
+            let mut node = hash.f(&leaves, &secret);
             // While the node is a right child, join it with the subtree root on its left.
             let (mut z, mut index) = (0, i);
             loop {
                 if index == (leaf >> z) ^ 1 {
-                    path[z * N..(z + 1) * N].copy_from_slice(&lean::words_node(&node));
+                    path[z * N..(z + 1) * N].copy_from_slice(&node);
                 }
                 if index & 1 == 0 {
                     break;
@@ -819,15 +682,19 @@ impl Stream {
                 depth -= 1;
                 z += 1;
                 index >>= 1;
-                parents.set(z as u32, (first >> z) + index, &stack[depth], &node);
-                node = hash.h(&parents, &mut w512);
+                parents.tree_height.set(z as u32);
+                parents.tree_index.set((first >> z) + index);
+                node = hash.h(&parents, &stack[depth], &node);
             }
             stack[depth] = node;
             depth += 1;
         }
-        self.roots[tree] = Array(lean::words_node(&stack[0]));
+        self.roots[tree] = stack[0];
         if tree + 1 == FORS_TREES {
-            self.message = hash.t(&address.fors_roots(), &self.roots);
+            self.message = hash.t(
+                &address.fors_roots(),
+                self.roots.map(|node| node.0).as_flattened(),
+            );
         }
     }
 

@@ -1,12 +1,12 @@
-"""Second ZPQ-SHA2-160 verifier, written separately from the Rust one."""
+"""Second ZPQ-B2SB-160 verifier, written separately from the Rust one."""
 import hashlib
 import struct
 
 NODE_BYTES = 20
 HEIGHTS = (16, 8, 8)  # Top first.
-MESSAGE_LABEL = b"ZPQ-SHA2-160/FORS/v1"
-DIGEST_LABEL = b"ZPQ-SHA2-160/DGST/v1"
-WOTS_LABEL = b"ZPQ-SHA2-160/WOTS/v1"
+MESSAGE_LABEL = b"ZPQ-B2SB-160/FORS/v1"
+DIGEST_LABEL = b"ZPQ-B2SB-160/DGST/v1"
+WOTS_LABEL = b"ZPQ-B2SB-160/WOTS/v1"
 WOTS_CHAINS = 53        # Base-8 digits of a 160-bit hash, after the required leading zero bit.
 WOTS_DIGIT_SUM = 232    # Required sum of those digits, which replaces a checksum.
 WOTS_COUNTER_BYTES = 4
@@ -32,14 +32,14 @@ def seeded_hash(seed_bytes, hash_function, block_size):
 
 
 def tree_hashes(seed_bytes):
-    return (seeded_hash(seed_bytes, hashlib.sha256, 64),
-            seeded_hash(seed_bytes, hashlib.sha512, 128))
+    return (seeded_hash(seed_bytes, hashlib.blake2s, 64),
+            seeded_hash(seed_bytes, hashlib.blake2b, 128))
 
 
 def message_hash(randomizer, public_key, message):
     """D, after the first stage I. Each stage starts with its own label; only I takes the message."""
-    first_stage = hashlib.sha512(MESSAGE_LABEL + randomizer + public_key + message).digest()
-    return hashlib.sha512(DIGEST_LABEL + randomizer + public_key[:NODE_BYTES] + first_stage
+    first_stage = hashlib.blake2b(MESSAGE_LABEL + randomizer + public_key + message).digest()
+    return hashlib.blake2b(DIGEST_LABEL + randomizer + public_key[:NODE_BYTES] + first_stage
                           + bytes(4)).digest()
 
 
@@ -58,7 +58,7 @@ def chain(hash256, layer, tree, leaf, chain_index, value, start, end):
 def wots_digits(pk_seed, layer, tree, leaf, node, counter):
     """Base-8 digits, most significant first, of the hash of a signed node and a counter."""
     data = WOTS_LABEL + pk_seed + address(layer, tree, 0, leaf) + node + counter
-    value = int.from_bytes(hashlib.sha256(data).digest()[:NODE_BYTES], "big")
+    value = int.from_bytes(hashlib.blake2s(data).digest()[:NODE_BYTES], "big")
     if value >> (3 * WOTS_CHAINS):
         return None
     return [(value >> (i * 3)) & 7 for i in reversed(range(WOTS_CHAINS))]
@@ -91,7 +91,7 @@ def verify(public_key, message, signature):
             at += NODE_BYTES
             pair = (sibling + value) if absolute & 1 else (value + sibling)
             absolute >>= 1
-            value = hash512(address(0, fors_tree, 3, fors_leaf, height, absolute), pair)
+            value = hash256(address(0, fors_tree, 3, fors_leaf, height, absolute), pair)
         roots.append(value)
     value = hash512(address(0, fors_tree, 4, fors_leaf), b"".join(roots))
 
@@ -115,6 +115,6 @@ def verify(public_key, message, signature):
             at += NODE_BYTES
             pair = (sibling + value) if leaf & 1 else (value + sibling)
             leaf >>= 1
-            value = hash512(address(layer, tree, 2, 0, height, leaf), pair)
+            value = hash256(address(layer, tree, 2, 0, height, leaf), pair)
         index = tree
     return value == root and at == len(signature)

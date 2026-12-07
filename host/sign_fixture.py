@@ -13,13 +13,13 @@ LEAVES_PER_PAGE = 12
 
 
 def fixture_message(number):
-    return b"ZPQ-SHA2-160 fixture message no." + number.to_bytes(4, "big")
+    return b"ZPQ-B2SB-160 fixture message no." + number.to_bytes(4, "big")
 
 
 def tree_levels(pk_seed, layer, tree, leaves, height=None):
     if height is None:
         height = HEIGHTS[-1-layer]
-    _, parent = tree_hashes(pk_seed)
+    parent, _ = tree_hashes(pk_seed)
     if len(leaves) != (1 << height) or any(len(node) != NODE_BYTES for node in leaves):
         raise ValueError("incomplete public leaf set")
     levels = [leaves]
@@ -46,7 +46,7 @@ def setup_key(app, key_number):
     upper = app.send(0x2c)
     if len(upper) != (HEIGHTS[0] - LIVE_HEIGHT) * NODE_BYTES:
         raise ValueError("invalid upper sibling response")
-    _, parent = tree_hashes(pk[:NODE_BYTES])
+    parent, _ = tree_hashes(pk[:NODE_BYTES])
     for offset in range(0, len(upper), NODE_BYTES):
         levels[-1].append(upper[offset:offset + NODE_BYTES])
         height = len(levels)
@@ -108,7 +108,7 @@ def sign(app, pk, top, cache, number):
             leaves = [raw[i:i+20] for i in range(0, len(raw), 20)]
             levels = tree_levels(pk[:20], layer, tree, leaves, 7)
             levels[-1].append(proof[140:160])
-            _, parent = tree_hashes(pk[:NODE_BYTES])
+            parent, _ = tree_hashes(pk[:NODE_BYTES])
             levels.append([parent(address(layer, tree, 2, 0, 8, 0), b"".join(levels[-1]))])
             path = path_for(levels, leaf)
             if path != proof[:160]:

@@ -55,9 +55,8 @@ impl Signer {
         self.public_leaves_len = 0;
         self.session = None;
         self.setup = Some(KeySetup::new(
-            fixture::seed(5, iteration),
-            fixture::seed(6, iteration),
-            fixture::seed(7, iteration),
+            fixture::secret(iteration),
+            fixture::public_seed(iteration),
         ));
     }
 

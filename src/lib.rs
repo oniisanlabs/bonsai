@@ -1,44 +1,21 @@
-//! Bonsai (ZPQ-SHA2-160), an experimental hash-based signature scheme proposed for Zcash transparent
-//! outputs. See `docs/spec.md` for the full definition.
+//! Bonsai (ZPQ-B2SB-160) is a hash-based post-quantum signature scheme proposed for
+//! Zcash transparent outputs. See `docs/spec.md` for the full definition.
 //!
 //! [`verify`] needs no allocation and no standard library. [`SigningKey`] is the reference
 //! signer, behind the default `sign` feature.
 #![no_std]
-// Only the lib25519 assembly wrapper needs `unsafe`. Every other build keeps it forbidden.
-#![cfg_attr(
-    not(all(
-        feature = "sha512-m4-asm",
-        target_arch = "arm",
-        target_endian = "little"
-    )),
-    forbid(unsafe_code)
-)]
-#![cfg_attr(
-    all(
-        feature = "sha512-m4-asm",
-        target_arch = "arm",
-        target_endian = "little"
-    ),
-    deny(unsafe_code)
-)]
+#![forbid(unsafe_code)]
 
 #[cfg(feature = "sign")]
 extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
+#[cfg(feature = "sign")]
 mod backend;
 mod fors;
 mod hash;
-#[cfg(all(
-    feature = "sha512-m4-asm",
-    target_arch = "arm",
-    target_endian = "little"
-))]
-mod lib25519_sha512;
 pub mod params;
-#[cfg(any(target_arch = "arm", test))]
-mod sha512;
 #[cfg(feature = "sign")]
 mod sign;
 #[cfg(all(test, feature = "sign"))]

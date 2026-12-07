@@ -3,7 +3,7 @@
 //! Run with `cargo bench --locked --bench sign_parallel` (or add `-- --workers N`, at least 2;
 //! defaults to `min(4, CPUs)`).
 use std::time::Instant;
-use zpq_sha2_160::{verify, KeyMode, SigningKey, SIGNATURE_BYTES};
+use zpq_blake2_160::{verify, KeyMode, SigningKey, SIGNATURE_BYTES};
 
 const MESSAGES: usize = 30;
 
@@ -30,7 +30,7 @@ fn parse_workers(available: usize) -> usize {
 }
 
 fn fixture_message(number: u32) -> Vec<u8> {
-    let mut message = b"ZPQ-SHA2-160 fixture message no.".to_vec();
+    let mut message = b"ZPQ-B2SB-160 fixture message no.".to_vec();
     message.extend(number.to_be_bytes());
     message
 }
@@ -57,8 +57,10 @@ fn summarize(samples_ms: &[f64]) -> (f64, f64, f64, f64, f64) {
 }
 
 fn bench_mode(label: &str, mode: KeyMode, parallel_workers: usize, default_workers: usize) {
+    let mut secret = [1; 40];
+    secret[20..].fill(2);
     let start = Instant::now();
-    let key = SigningKey::from_seeds(mode, [1; 20], [2; 20], [3; 20]);
+    let key = SigningKey::from_seed(mode, secret, [3; 20]);
     let setup_s = start.elapsed().as_secs_f64();
     let pk = key.public_key();
 
