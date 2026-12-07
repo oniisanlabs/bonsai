@@ -1,12 +1,204 @@
 # Bonsai specification
 
-Bonsai (ZPQ-B2SB-160) is a hash-based post-quantum signature scheme proposed for Zcash transparent outputs. It uses the FORS and XMSS constructions of [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) and fixed-sum one-time signatures. The [security notes](security.md) describe the assumptions and modeled signing budgets.
+Bonsai (ZPQ-B2SB-160) is a hash-based post-quantum signature scheme proposed for Zcash transparent outputs.
+It is a 160-bit-secure variant of SLH-DSA (standardized in [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) catering to blockchain-orientated (sometimes Zcash-specific) constraints.
 
-## 1. Structure
+Bonsai keeps the basic SPHINCS architecture (FORS + XMSS hypertree), but makes three major changes:
 
-FORS signs the message digest by revealing one secret and a Merkle authentication path in each of eighteen trees. A three-layer hypertree connects that FORS public key to the signer's public root. A one-time key in the bottom layer signs the FORS public key. Each layer above signs the root of the tree below it. Verification reconstructs all three roots and compares the last one with the public key.
+- **WOTS+C**: replaces WOTS+ checksum chains with fixed-sum digit constraint, enforced through counter grinding.
+- **Blockchain-aware parameter and hash function choices**: retunes the security parameters, including the FORS configuration and signing budget, to target a shorter key lifetime, smaller signature, and cheaper verification.
+- **Hypertree pruning**: (optionally) allows regular wallets to store only a fraction of the one-time keys, reducing key-generation time and storage requirements at the cost of additional signing-time randomizer grinding.
 
-The digest selects a 32-bit FORS key position. A custody signer can use any position. A regular signer searches for a randomizer that selects a position with a live leaf in each layer. The signature carries the same authentication path lengths for both modes.
+The [parameter study](https://bonsai.zakura.com/#why) gives the reasoning and data behind each change, and [section 8](#8-relationship-to-fips-205) summarizes the differences from FIPS 205. The [security notes](security.md) describe the assumptions and modeled signing budgets.
+
+## 1. Overview
+
+This section describes Bonsai as a set of changes to SLH-DSA. It assumes that you know FIPS 205. The figure shows the full structure. Each subsection then examines one part, from the message digest up to the top tree. Each subsection uses one formula or bit layout as its anchor.
+
+```
+                        PK.root
+                           /\
+                          /  \
+                         /    \
+                        /      \
+  layer 2              / h'=16  \
+                      /#_________\                path       320 B
+                       o                          WOTS+C   1,064 B
+                       |
+                       /\
+                      /  \
+                     /    \
+  layer 1           / h'=8 \
+                   /####____\                     path       160 B
+                     o                            WOTS+C   1,064 B
+                     |
+                     /\
+                    /  \
+                   /    \
+  layer 0         / h'=8 \
+                 /####____\                       path       160 B
+                   o                              WOTS+C   1,064 B
+                   |
+                FORS pk
+                   |
+     +---------+---+-----+----------------+
+     |         |         |                |
+     /\        /\        /\               /\
+    /  \      /  \      /  \             /  \
+   /a=10\    /a=10\    /a=10\   ...     /a=10\
+  /______\  /______\  /______\         /______\   FORS     3,960 B
+  |<------------- k = 18 trees -------------->|
+
+  # leaves that a regular key builds      o one-time key on the signing path
+```
+
+Each triangle shows its height. The right column gives the bytes that each part adds to a signature. With the randomizer `R`, the parts sum to 7,812 bytes:
+
+```
+  R                                       20 B
+  FORS      (18 x 10 + 18) x 20   =    3,960 B    18 paths of 10 nodes
+                                                  and 18 revealed secrets
+  paths     (16 + 8 + 8) x 20     =      640 B    one path for each layer
+  WOTS+C    3 x 1,064             =    3,192 B    one signature for each layer
+                                     ---------
+  signature                            7,812 B
+```
+
+### 1.1 Keys, randomizer and digest
+
+```
+  PK = S || PK.root                                                20 + 20 B
+  R  = first20(BLAKE2b-512(key = SK.prf, S || message label || M || be32(c)))
+  I  = BLAKE2b-512(message label || R || PK || M)
+  D  = BLAKE2b-512(digest label || R || S || I || four zero bytes)
+```
+
+The public key `PK` has two parts: the public seed `S` and the root `PK.root` of the top tree. Each hash output is truncated to $n = 20$ bytes.
+
+The randomizer `R` is a hash of the message `M`, keyed by the secret `SK.prf`. It is deterministic. A regular signer increments the counter `c` to get a different `R` ([section 1.4](#14-pruned-regular-keys)).
+
+The digest `D` follows `H_msg` of FIPS 205. It has two stages: `R`, `PK` and `M` go into `I`, then `I` goes into `D`. Each stage starts with its own label. There is no pre-hash of `M`.
+
+The hypertree has a total height of $h = 32$, so it has $2^{32}$ bottom leaves. Each bottom leaf signs one FORS public key. Thus a key has $2^{32}$ FORS instances, and `D` selects one of them.
+
+The signer does not store FORS secrets or one-time secrets. Each secret is a hash of `SK.seed` and an address that gives its layer, tree, leaf and index. The signer computes only the secrets that the current signature needs.
+
+### 1.2 The digest
+
+```
+    |<------------ 180 bits ------------>|<----- 32 bits ----->|
+    +-------+-------+-- ... --+----------+---------------------+---------
+    |  i_0  |  i_1  |         |   i_17   |          J          | unused
+    +-------+-------+-- ... --+----------+---------------------+---------
+    0       10      20        170        180                   212
+```
+
+`D` has 512 bits. Signing reads the first 212 bits, most significant bit first in each byte:
+
+- Bits 0 to 179 are the message that FORS signs. They are $k = 18$ indices, `i_0` to `i_17`, of $a = 10$ bits each. Index `i_t` selects one leaf in FORS tree `t`.
+- Bits 180 to 211 are the position `J`. `J` selects one FORS instance and one path through the hypertree.
+- Bonsai does not use bits 212 to 511. There is no grinding field.
+
+FORS is the same as in FIPS 205. Only $k$ and $a$ change.
+
+### 1.3 The hypertree
+
+The hypertree has three XMSS layers. From the top, their heights are 16, 8 and 8. SLH-DSA-SHA2-128s and SLH-DSA-SHA2-192s use seven layers of height 9. The digest slice `J` ([section 1.2](#12-the-digest)) gives the leaf index for each layer, and the bits above a leaf index give its tree:
+
+```
+     31                           16 15            8 7             0
+    +-------------------------------+---------------+---------------+
+    |     leaf in layer 2 (top)     | leaf, layer 1 | leaf, layer 0 |
+    +-------------------------------+---------------+---------------+
+    |<----- tree in layer 1 ------>|
+    |<------------- tree in layer 0 -------------->|
+```
+
+At each layer, the one-time key at the selected leaf signs one node. At layer 0, this node is the FORS public key. At layers 1 and 2, it is the root of the tree below. The signer builds the top tree once, at key generation. It builds a lower tree each time that a signature uses it. For this reason, the lower trees are short.
+
+The one-time signature is WOTS+C with base $w = 8$. WOTS+C changes one part of WOTS+: the checksum. WOTS+ signs $\ell_1$ base-$w$ digits $d_i$ of a node. A forger can hash a revealed chain value further, which raises its digit. To stop this, WOTS+ also signs a checksum in $\ell_2$ more chains:
+
+```math
+\mathrm{csum} = \sum_{i=0}^{\ell_1 - 1} (w - 1 - d_i)
+```
+
+A raised digit lowers the checksum, and to lower a checksum digit needs a hash preimage. With $n = 20$ and $w = 8$, $\ell_1 = \lceil 160 / 3 \rceil = 54$ and $\ell_2 = \lfloor \log_2(54 \cdot 7) / 3 \rfloor + 1 = 3$.
+
+WOTS+C removes the $\ell_2$ checksum chains. To sign a node, the signer hashes the node with a 4-byte counter into a 160-bit digit hash `G`. The leading bit of `G` must be zero, so 159 bits remain: $\ell_1 - 1 = 53$ digits $d_0, \dots, d_{52}$. The digits must also have a fixed sum:
+
+```math
+\sum_{i=0}^{52} d_i = 232
+```
+
+The signer increments the counter until `G` meets both conditions. A forger who raises one digit must lower a different digit, which needs a hash preimage. Thus the checksum is not necessary. This trades signing time for a smaller signature:
+
+```math
+1064 = \underbrace{4}_{\text{counter}} + (\ell_1 - 1) \cdot 20
+```
+
+WOTS+ with the same parameters uses $(\ell_1 + \ell_2) \cdot 20 = 1140$ bytes. The verifier checks both conditions in place of the checksum.
+
+Every node is 20 bytes. Bonsai computes each node with BLAKE2s-256 or BLAKE2b-512, truncated to 20 bytes. The figure shows which function computes which node, and how many nodes it hashes:
+
+```
+                          node                   input                   hash
+                          ---------------------  ----------------------  -----------
+  XMSS, at each layer
+            root
+            /  \          XMSS tree node         left and right child    BLAKE2s-256
+          ..    ..
+         /  \
+     leaf    ..           XMSS leaf = WOTS+C pk  53 chain ends           BLAKE2b-512
+       |                                         (53 Winternitz chains)
+  +----+----+- .. -+
+  ^    ^    ^      ^      WOTS+C chain value     previous chain value    BLAKE2s-256
+  |    |    |      |
+  o    o    o      o      WOTS+C sk              SK.seed                 BLAKE2s-256
+
+  FORS, at each position
+      FORS pk             FORS pk                18 FORS tree roots      BLAKE2b-512
+         |                                       (k = 18 trees)
+  +------+------+
+  /\     /\ ..  /\
+ /  \   /  \   /  \       FORS tree node         left and right child    BLAKE2s-256
+/____\ /____\ /____\      FORS leaf              FORS sk                 BLAKE2s-256
+  o      o      o         FORS sk                SK.seed                 BLAKE2s-256
+```
+
+The number of input nodes decides the function:
+
+**Rule: a hash uses BLAKE2s-256 only if its address and all its input nodes fit in one 64-byte block after the `S` block. That allows at most two nodes. A hash of more nodes uses BLAKE2b-512.**
+
+As in FIPS 205, each input starts with one block that holds only the public seed `S` and zeros. The address takes 22 bytes, and two nodes take 40 bytes. These 62 bytes fit in the next 64-byte block, which is the last. Thus no intermediate hash state depends on a node.
+
+With three or more nodes, the input spans several blocks, and the intermediate states depend on the nodes. Two inputs that collide in an intermediate state and have the same remaining bytes give the same output. A 256-bit state allows this collision in about $2^{128}$ work, below the 160-bit target. The 512-bit state of BLAKE2b-512 prevents it ([security notes](security.md#key-separation-and-message-hashing)). Only the two public-key hashes, of 18 and 53 nodes, are in this group.
+
+FIPS 205 uses SHA-512 for parents at categories 3 and 5. Under the rule, Bonsai uses BLAKE2s-256 for parents.
+
+### 1.4 Pruned regular keys
+
+```
+     31         25 24             16   14          8   6           0
+    +-------------+-----------------+-+-------------+-+-------------+
+    |0 0 0 0 0 0 0|      9 bits     |0|    7 bits   |0|    7 bits   |
+    +-------------+-----------------+-+-------------+-+-------------+
+      bits 31-25, 15 and 7 must be zero: (J & 0xFE008080) == 0
+```
+
+Key generation must compute `PK.root`. For a full top tree, it must build all $2^{16}$ one-time public keys. On a Nano S Plus, this would take about 20 minutes, and the leaves would use 1.3 MB of storage.
+
+Bonsai has two key modes. A custody key builds the full trees. A regular key builds only a slice of each tree:
+
+- In the top tree, it builds leaves 0 to 511, which is $2^9$ of $2^{16}$. It derives the 7 right siblings above them from `SK.prf`.
+- In each lower tree, it builds leaves 0 to 127, which is $2^7$ of $2^8$. It derives 1 right sibling.
+
+[Section 4](#4-key-generation) gives the derivation. A position is usable only if its leaf is in the built slice at each layer. Thus bits 31 to 25, 15 and 7 of `J` must be zero.
+
+A regular signer increments the randomizer counter `c` ([section 1.1](#11-keys-randomizer-and-digest)) until `J` is usable. The expected number of tries is $2^{16-9} \cdot 2 \cdot 2 = 2^9 = 512$.
+
+In exchange, key generation builds $2^7 = 128$ times fewer top keys. It takes about 9.6 s on a Nano S Plus ([measurements](measurements.md#blake2s-parents-in-fors-and-xmss)), and the top leaves use 10 KB. Derived siblings look like all other path nodes, so pruning does not change the verifier.
+
+The cost is lifetime. A regular key signs at $2^{23}$ positions, not $2^{32}$, and its budget is $2^{21}$ signatures. A custody key accepts the first `R`, and its budget is $2^{28}$ signatures.
 
 ## 2. Parameters
 

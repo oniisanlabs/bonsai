@@ -1,8 +1,8 @@
 # Ledger Nano S Plus test signer
 
-The regular-mode fixture app, `ZPQ 7812 Test`, signs numbered test messages with keys that anyone can compute. It never derives a wallet key and asks the device for no curve or derivation path. All examples use test key number zero.
+The regular-mode fixture app, `ZPQ 7812 Test`, signs numbered messages with publicly derivable test keys. It asks the device for no curve or derivation path. The streaming example uses test key zero.
 
-The streaming app and benchmark each generate a 40-byte test secret K and a 20-byte public seed S from the fixture number. Both use the full K to derive SK.seed and SK.prf as specified in [key generation](spec.md#4-key-generation). The benchmark uses the Keystone fixture values to keep measurements comparable.
+## Build and run
 
 For a reproducible application hash, use a fresh checkout or move an existing `ledger/target/` aside before building. The SDK can reuse the app name from an earlier build in that directory. From the repository root, with Docker running and network access to GitHub Container Registry, GitHub and crates.io:
 
@@ -11,9 +11,7 @@ For a reproducible application hash, use a fresh checkout or move an existing `l
 cat ledger/target/nanosplus/release/zpq-fixture.sha256
 ```
 
-The streaming signer always uses Thumb-2 BLAKE2s-256 rounds for F and H on both the Nano S Plus and Flex. This covers WOTS chain starts and steps, FORS secrets and leaves, and binary parents in both trees. RustCrypto still handles WOTS digit hashing and BLAKE2b-512. The [Nano S Plus measurements](measurements.md#nano-s-plus-streaming-firmware) compare revisions of the streaming signer.
-
-The app builds at optimization level 3 for the CPU Ledger's C SDK targets on these chips (`cortex-m35p`, no DSP, soft float, set in `ledger/.cargo/config.toml`). Build inputs and firmware outputs live under `ledger/target/`. The ELF is `ledger/target/nanosplus/release/zpq-fixture`.
+The build produces `ledger/target/nanosplus/release/zpq-fixture`. Firmware hash implementations are listed in the [credits](credits.md), and device results are in the [measurements](measurements.md#nano-s-plus-streaming-firmware).
 
 To reproduce a signature, run the emulator in one terminal:
 
@@ -28,7 +26,7 @@ python3 host/sign_fixture.py 130 ledger/target/reproduced-130.sig
 cmp ledger/target/reproduced-130.sig vectors/130.sig
 ```
 
-A successful comparison exits with status zero. The emulator listens on localhost port 9999. Set `APDU_PORT` on the emulator and pass `--port` to the host to choose another port. The host also supports `--usb` for an already-running research app through the optional `ledgercomm[hid]` package.
+The emulator listens on localhost port 9999. Set `APDU_PORT` on the emulator and pass `--port` to the host to choose another port. To use an open app over USB, install `ledgercomm[hid]` and pass `--usb`.
 
 With the emulator running, `python3 host/check_emulator.py` exercises command ordering, cache hits, and recovery after a new key setup.
 
@@ -36,7 +34,7 @@ The same app runs on a Ledger Flex. Build it with `LEDGER_SDK_TAG=v26.6.5 ./ledg
 
 ## Bench
 
-The `bench` feature replaces fixture commands with timed phases for the selected suite. The host prints `PQRESULT` and `PQTRACE` lines. Build it and start its emulator, then run the host in another terminal:
+The `bench` feature replaces fixture commands with timed phases and uses the Keystone test fixtures for comparison. The host prints `PQRESULT` and `PQTRACE` lines. Start the emulator, then run the host in another terminal:
 
 ```sh
 LEDGER_SDK_TAG=v26.6.5 ./ledger/build.sh flex --features bench
@@ -46,11 +44,11 @@ python3 host/bench_ledger.py
 
 On a device, sideload the app with `python3 -m ledgerblue.runScript --scp --fileName ledger/target/flex/release/zpq-fixture.apdu --elfFile ledger/target/flex/release/zpq-fixture`, approve the unsafe manager on the device, open the app and pass `--usb`. Use `--iterations` to change the default of ten fresh key setups and signatures.
 
-A Ledger app can't read a clock while it computes. Its only time source is the 100 ms ticker event, which arrives between commands, and unprivileged code can't read SysTick or the cycle counter. So the app runs each phase of key setup and signing as a command of its own, and the host times each exchange less the median time of an empty one, which the `PQRUN` line reports. One-time public keys are computed 32 to a command, so no command runs long.
+The host times each setup and signing phase over a separate command and subtracts the median time of an empty exchange, reported on the `PQRUN` line. The app computes one-time public keys in batches of 32 per command.
 
 The two stream rows hash 10,000 blocks including finalization. The remaining rows measure F, H for two children and T for 53 chain ends. The host independently recomputes each result, verifies every signature and checks the first ten keys and signature fingerprints against the Rust reference. The last four bytes of each 32-byte message encode its zero-based iteration in big-endian order.
 
-This benchmark retains the live top tree on the device. The fixture below streams its leaves to the host instead.
+The benchmark retains the live top tree on the device. The streaming protocol below sends its leaves to the host.
 
 ### Check the full BLAKE2s state
 

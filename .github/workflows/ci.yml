@@ -21,25 +21,70 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install stable --profile minimal --component rustfmt
           rustup toolchain install 1.87 --profile minimal
           rustup default stable
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - name: The verifier builds without the signer or an allocator
-        run: cargo clippy --locked --no-default-features --lib -- -D warnings
-      - name: The signer builds without the standard library
-        run: cargo clippy --locked --no-default-features --features sign --all-targets -- -D warnings
-      - run: cargo test --locked
-      - name: The signer passes its tests without the standard library
-        run: cargo test --locked --no-default-features --features sign
-      - name: Check the verification hash counts
-        run: cargo test --locked --features trace --test verification_cost
       - name: Minimum supported Rust version
         run: cargo +1.87 check --locked --all-targets
       - name: Python verifier agrees on every vector
         working-directory: host
         run: python3 -m unittest test_vectors test_transport test_fors_keys
+
+  # Every feature set a consumer can ship, linted and tested on its own. Cargo unifies features
+  # across a dependency graph, so a set that works only beside another one fails here.
+  features:
+    name: Features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            flags: ""
+          # zakura-core/common ships this set, with `std` as an option of its own.
+          - name: signer without std
+            flags: --no-default-features --features sign
+          # The verifier alone needs no allocator.
+          - name: verifier
+            flags: --no-default-features
+          - name: signer with std and trace
+            flags: --features trace
+          - name: signer with trace
+            flags: --no-default-features --features sign,trace
+          - name: verifier with trace
+            flags: --no-default-features --features trace
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
+      - run: cargo test --locked ${{ matrix.flags }}
+
+  # Hardware wallets build the crate for 32-bit ARM targets that have no standard library. A
+  # dependency that pulls in `std` still builds on the host and fails only here.
+  arm:
+    name: 32-bit ARM builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustup target add thumbv7em-none-eabihf
+      # Keystone builds its Rust code for thumbv7em-none-eabihf.
+      - name: Cortex-M4 signer, signer with trace and verifier
+        run: |
+          for features in "--features sign" "--features sign,trace" ""; do
+            flags="--locked --lib --target thumbv7em-none-eabihf --no-default-features $features"
+            cargo clippy $flags -- -D warnings
+            cargo build $flags
+          done
 
   firmware:
     name: ${{ matrix.name }}
