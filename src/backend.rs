@@ -5,6 +5,9 @@ use blake2::{
 };
 use zeroize::Zeroizing;
 
+/// A keyed BLAKE2b-512 state. Its chaining state is as good as the key: it computes the tag of
+/// any message that starts with the prefix. The signer keys it with the key input or
+/// with SK.prf, so every instance and every clone wipes its chaining state when it drops.
 #[derive(Clone)]
 pub(crate) struct KeyedBlake2b {
     core: Blake2bVarCore,
@@ -19,10 +22,11 @@ impl KeyedBlake2b {
         assert!(matches!(key.len(), 20 | 40));
         assert!(!prefix.is_empty());
         let mut core = Blake2bVarCore::new_with_params(&[], &[], key.len(), 64);
-        let mut block = Zeroizing::new([0u8; 128]);
-        block[..key.len()].copy_from_slice(key);
-        core.update_blocks(core::slice::from_ref((&*block).into()));
-        drop(block);
+        {
+            let mut block = Zeroizing::new([0u8; 128]);
+            block[..key.len()].copy_from_slice(key);
+            core.update_blocks(core::slice::from_ref((&*block).into()));
+        }
         let mut mac = Self {
             core,
             buffer: Buffer::<Blake2bVarCore>::default(),
@@ -36,18 +40,48 @@ impl KeyedBlake2b {
             .digest_blocks(input, |blocks| self.core.update_blocks(blocks));
     }
 
-    pub(crate) fn finalize(mut self) -> [u8; 64] {
-        let mut tag = [0; 64];
+    /// Writes the final tag into the caller’s buffer. A caller that derives a secret wipes it.
+    pub(crate) fn finalize_into(&mut self, tag: &mut [u8; 64]) {
         self.core
-            .finalize_variable_core(&mut self.buffer, (&mut tag).into());
-        tag
+            .finalize_variable_core(&mut self.buffer, tag.into());
+    }
+
+    /// Replaces the keyed chaining state with an unkeyed one. `Blake2bVarCore` has no wipe of its
+    /// own, so the assignment overwrites it in place, and `black_box` keeps the compiler from
+    /// dropping the write. The buffer holds only message bytes, never key bytes.
+    fn wipe(&mut self) {
+        self.core = Blake2bVarCore::new_with_params(&[], &[], 0, 64);
+        core::hint::black_box(&self.core);
+    }
+}
+
+impl Drop for KeyedBlake2b {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Blake2bVarCore, Buffer, KeyedBlake2b};
+    use blake2::{Blake2b512, Digest};
     use std::format;
+
+    /// After the wipe that `drop` runs, the state no longer depends on the key: the tag is the
+    /// unkeyed BLAKE2b-512 hash of the buffered message bytes.
+    #[test]
+    fn a_wiped_state_forgets_the_key() {
+        for (len, message) in [(20, &[0x42; 20][..]), (40, &[0x42; 127][..])] {
+            let mut mac = KeyedBlake2b::new(&[0xa7; 40][..len], message);
+            let mut keyed = [0; 64];
+            mac.clone().finalize_into(&mut keyed);
+            mac.wipe();
+            let mut wiped = [0; 64];
+            mac.finalize_into(&mut wiped);
+            assert_ne!(wiped, keyed);
+            assert_eq!(wiped[..], Blake2b512::digest(message)[..]);
+        }
+    }
 
     #[test]
     fn short_prefix_does_not_retain_key_bytes_past_the_cursor() {

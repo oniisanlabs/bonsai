@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The reference signer wipes its secret inputs even when key generation unwinds, and clears derived secrets and temporary signature buffers on drop.
+
 ## 0.4.0-rc.1 (2026-12-07)
 
 The BLAKE2s parent hash and revised parameter block still require security review.

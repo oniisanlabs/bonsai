@@ -10,13 +10,11 @@ use crate::params::{
     PARAMETER_BLOCK, PRUNED_NODE_LABEL, PRUNED_POSITION_BITS, PUBLIC_KEY_BYTES, SIGNATURE_BYTES,
     WOTS_CHAINS, WOTS_DIGIT_SUM, WOTS_MAX_DIGIT,
 };
-#[cfg(feature = "trace")]
-use crate::trace::KeygenTrace;
-use crate::trace::{SignTrace, Stopwatch, TreeTrace};
+use crate::trace::{KeygenTrace, SignTrace, Stopwatch, TreeTrace};
 use crate::{fors, wots};
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use blake2::{Blake2b512, Digest};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Every level of a Merkle tree, leaves first, root last.
 type Levels = Vec<Vec<Node>>;
@@ -31,40 +29,55 @@ pub enum KeyMode {
     Custody = 1,
 }
 
-/// Both roles use the entire secret. Mode, role and the parameter hash separate their outputs.
-pub(crate) fn derive_secrets(mut key: [u8; 2 * N], mode: KeyMode) -> (Node, Node) {
+/// Derives SK.seed (role 0) and SK.prf (role 1) from the entire 40-byte secret. Mode, role and
+/// the parameter hash separate their outputs.
+///
+/// The keyed BLAKE2b states and tags and both returned secrets are wiped when they go out of
+/// scope.
+pub(crate) fn derive_secrets(
+    key: &[u8; 2 * N],
+    mode: KeyMode,
+) -> (Zeroizing<Node>, Zeroizing<Node>) {
     let parameters = Blake2b512::digest(PARAMETER_BLOCK);
-    let derive = |role: u8| -> Node {
-        let mut mac = KeyedBlake2b::new(&key, KEY_LABEL);
+    let derive = |role: u8| {
+        let mut mac = KeyedBlake2b::new(&key[..], KEY_LABEL);
         mac.update(&[mode as u8, role]);
         mac.update(&parameters);
-        mac.finalize()[..N].try_into().unwrap()
+        let mut tag = Zeroizing::new([0; 64]);
+        mac.finalize_into(&mut tag);
+        let mut secret = Zeroizing::new([0; N]);
+        secret.copy_from_slice(&tag[..N]);
+        secret
     };
-    let secrets = (derive(0), derive(1));
-    key.zeroize();
-    secrets
+    (derive(0), derive(1))
 }
 
-fn default_workers() -> usize {
-    #[cfg(feature = "std")]
-    {
-        std::thread::available_parallelism().map_or(1, usize::from)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        1
-    }
+// Never grow the allocation. Reallocating could free a partial signature before it is wiped.
+fn append(out: &mut &mut [u8], field: &[u8]) {
+    out.split_off_mut(..field.len())
+        .expect("signature field exceeds the remaining space")
+        .copy_from_slice(field);
 }
 
 /// A signing key: two secret seeds, the public seed and the prepared top tree.
 pub struct SigningKey {
     mode: KeyMode,
-    sk_seed: Node,
-    sk_prf: Node,
+    sk_seed: Box<Node>,
+    sk_prf: Box<Node>,
     public_key: [u8; PUBLIC_KEY_BYTES],
     hashes: Hashes,
     top: Levels,
     workers: usize,
+}
+
+/// Borrow the original argument so unwinding wipes it in place, even if the
+/// first clock read panics before key generation starts.
+struct SecretInput<'a>(&'a mut [u8; 2 * N]);
+
+impl Drop for SecretInput<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl SigningKey {
@@ -77,9 +90,12 @@ impl SigningKey {
     ///
     /// Regular setup builds 512 leaves. Custody setup, and signing in both modes, distribute
     /// their work across available CPUs when built with the default standard-library support.
+    ///
+    /// The signer wipes its copy of `secret` even if key generation unwinds. The caller
+    /// remains responsible for wiping its own copy. The key wipes both seeds on drop.
     #[must_use]
-    pub fn from_seed(mode: KeyMode, secret: [u8; 2 * N], pk_seed: Node) -> Self {
-        Self::build(mode, secret, pk_seed, default_workers())
+    pub fn from_seed(mode: KeyMode, mut secret: [u8; 2 * N], pk_seed: Node) -> Self {
+        Self::build(mode, &mut secret, pk_seed, default_workers, Stopwatch::off).0
     }
 
     /// A process that already signs on several threads should pass one worker, so that concurrent
@@ -88,11 +104,11 @@ impl SigningKey {
     #[must_use]
     pub fn from_seed_with_workers(
         mode: KeyMode,
-        secret: [u8; 2 * N],
+        mut secret: [u8; 2 * N],
         pk_seed: Node,
         workers: usize,
     ) -> Self {
-        Self::build(mode, secret, pk_seed, workers)
+        Self::build(mode, &mut secret, pk_seed, || workers, Stopwatch::off).0
     }
 
     /// [`Self::from_seed`], also timing each phase of the key setup with `clock`, which
@@ -101,58 +117,47 @@ impl SigningKey {
     #[must_use]
     pub fn from_seed_traced(
         mode: KeyMode,
-        secret: [u8; 2 * N],
+        mut secret: [u8; 2 * N],
         pk_seed: Node,
         clock: &mut dyn FnMut() -> u64,
     ) -> (Self, KeygenTrace) {
-        let workers = default_workers();
-        let mut stopwatch = Stopwatch::new(clock);
-        let (sk_seed, sk_prf) = derive_secrets(secret, mode);
-        let secrets_ns = stopwatch.lap();
-        let (key, top) =
-            Self::build_derived(mode, sk_seed, sk_prf, pk_seed, workers, &mut stopwatch);
-        (key, KeygenTrace { secrets_ns, top })
+        Self::build(mode, &mut secret, pk_seed, default_workers, || {
+            Stopwatch::new(clock)
+        })
     }
 
-    pub(crate) fn build(mode: KeyMode, secret: [u8; 2 * N], pk_seed: Node, workers: usize) -> Self {
-        let workers = workers.max(1);
-        let (sk_seed, sk_prf) = derive_secrets(secret, mode);
-        Self::build_derived(
-            mode,
-            sk_seed,
-            sk_prf,
-            pk_seed,
-            workers,
-            &mut Stopwatch::off(),
-        )
-        .0
-    }
-
-    /// Builds the key from the derived secret seeds, timing the top tree with `stopwatch`.
-    fn build_derived(
+    pub(crate) fn build<'a>(
         mode: KeyMode,
-        sk_seed: Node,
-        sk_prf: Node,
+        secret: &mut [u8; 2 * N],
         pk_seed: Node,
-        workers: usize,
-        stopwatch: &mut Stopwatch,
-    ) -> (Self, TreeTrace) {
-        let mut key = Self {
-            mode,
-            sk_seed,
-            sk_prf,
-            public_key: [0; PUBLIC_KEY_BYTES],
-            hashes: Hashes::new(&pk_seed),
-            top: Vec::new(),
-            workers,
+        workers: impl FnOnce() -> usize,
+        start: impl FnOnce() -> Stopwatch<'a>,
+    ) -> (Self, KeygenTrace) {
+        let input = SecretInput(secret);
+        let workers = workers().max(1);
+        let stopwatch = &mut start();
+        let secrets_ns;
+        let mut key = {
+            let (seed, prf) = derive_secrets(input.0, mode);
+            drop(input);
+            secrets_ns = stopwatch.lap();
+            Self {
+                mode,
+                hashes: Hashes::new(&pk_seed),
+                sk_seed: boxed(&seed),
+                sk_prf: boxed(&prf),
+                public_key: [0; PUBLIC_KEY_BYTES],
+                top: Vec::new(),
+                workers,
+            }
         };
         let top = Position::new(TOP_LAYER, 0);
         key.public_key[..N].copy_from_slice(&pk_seed);
         let workers = if mode == KeyMode::Custody { workers } else { 1 };
-        let (levels, trace) = key.tree(top, workers, stopwatch);
+        let (levels, top) = key.tree(top, workers, stopwatch);
         key.top = levels;
         key.public_key[N..].copy_from_slice(root(&key.top));
-        (key, trace)
+        (key, KeygenTrace { secrets_ns, top })
     }
 
     /// The public seed followed by the hypertree root.
@@ -251,8 +256,9 @@ impl SigningKey {
         let (randomizer, digest, tries) = self.randomizer(message);
         trace.randomizer_ns = stopwatch.lap();
         trace.randomizer_tries = tries;
-        let mut out = Vec::with_capacity(SIGNATURE_BYTES);
-        out.extend(randomizer);
+        let mut candidate = Zeroizing::new(vec![0; SIGNATURE_BYTES]);
+        let mut out = candidate.as_mut_slice();
+        append(&mut out, &randomizer);
 
         let mut signed = self.fors_sign(&digest, workers, &mut out);
         trace.fors_ns = stopwatch.lap();
@@ -273,12 +279,15 @@ impl SigningKey {
                 rebuilt = levels;
                 &rebuilt
             };
-            out.extend(sibling_path(levels, key.leaf).flatten());
+            for node in sibling_path(levels, key.leaf) {
+                append(&mut out, node);
+            }
             signed = *root(levels);
             index = key.tree;
             trace.paths_ns += stopwatch.lap();
         }
-        out.try_into().expect("the fields add up to a signature")
+        assert!(out.is_empty(), "incomplete signature");
+        candidate.as_slice().try_into().unwrap()
     }
 
     /// Tries counters from zero until the position belongs to the prepared top tree. The BLAKE2b
@@ -287,13 +296,14 @@ impl SigningKey {
     /// four bytes.
     /// Returns the randomizer, its message digest and how many randomizers it tried.
     fn randomizer(&self, message: &[u8]) -> (Node, MessageDigest, u32) {
-        let mut mac = KeyedBlake2b::new(&self.sk_prf, &self.public_key[..N]);
+        let mut mac = KeyedBlake2b::new(&self.sk_prf[..], &self.public_key[..N]);
         mac.update(MESSAGE_LABEL);
         mac.update(message);
         for counter in 0..=u32::MAX {
             let mut attempt = mac.clone();
             attempt.update(&counter.to_be_bytes());
-            let tag = attempt.finalize();
+            let mut tag = [0; 64];
+            attempt.finalize_into(&mut tag);
             let mut randomizer = [0; N];
             randomizer.copy_from_slice(&tag[..N]);
             let digest = message_digest(&randomizer, &self.public_key, message);
@@ -307,14 +317,15 @@ impl SigningKey {
     }
 
     /// Appends eighteen FORS proofs and returns the FORS public key.
-    fn fors_sign(&self, digest: &MessageDigest, workers: usize, out: &mut Vec<u8>) -> Node {
+    fn fors_sign(&self, digest: &MessageDigest, workers: usize, out: &mut &mut [u8]) -> Node {
         let key = Position::new(0, digest.index);
         let mut roots = [[0; N]; FORS_TREES];
-        let proofs = out.len();
-        out.resize(proofs + FORS_TREES * FORS_PROOF_BYTES, 0);
+        let proofs = out
+            .split_off_mut(..FORS_TREES * FORS_PROOF_BYTES)
+            .expect("signature field exceeds the remaining space");
         let mut trees: Vec<_> = roots
             .iter_mut()
-            .zip(out[proofs..].chunks_exact_mut(FORS_PROOF_BYTES))
+            .zip(proofs.chunks_exact_mut(FORS_PROOF_BYTES))
             .collect();
         run_chunks(&mut trees, workers, |start, chunk| {
             for (offset, (root_slot, proof)) in chunk.iter_mut().enumerate() {
@@ -322,7 +333,7 @@ impl SigningKey {
                 let first = fors::first_leaf(tree);
                 let chosen = digest.fors_leaves[tree];
                 let (tree_root, path) = self.fors_tree(key, first, chosen);
-                proof[..N].copy_from_slice(&self.fors_secret(key, first, chosen));
+                proof[..N].copy_from_slice(&self.fors_secret(key, first, chosen)[..]);
                 proof[N..].copy_from_slice(path.as_flattened());
                 **root_slot = tree_root;
             }
@@ -330,10 +341,10 @@ impl SigningKey {
         fors::compress_roots(&self.hashes, key, &roots)
     }
 
-    /// The secret value of leaf `leaf` of the FORS tree whose first leaf is `first`.
-    fn fors_secret(&self, key: Position, first: u32, leaf: u32) -> Node {
+    /// Wipe the selected leaf secret after its last use.
+    fn fors_secret(&self, key: Position, first: u32, leaf: u32) -> Zeroizing<Node> {
         let address = key.address(Kind::ForsSecret, [key.leaf, 0, first + leaf]);
-        self.hashes.f(address, &self.sk_seed)
+        Zeroizing::new(self.hashes.f(address, &self.sk_seed))
     }
 
     /// Builds the FORS tree whose first leaf is `first` one leaf at a time, holding one waiting
@@ -372,16 +383,26 @@ impl SigningKey {
         (tree_root, path)
     }
 
-    fn wots_secret(&self, key: Position, chain: usize) -> Node {
+    fn wots_secret(&self, key: Position, chain: usize) -> Zeroizing<Node> {
         let address = key.address(Kind::WotsSecret, [key.leaf, chain as u32, 0]);
-        self.hashes.f(address, &self.sk_seed)
+        Zeroizing::new(self.hashes.f(address, &self.sk_seed))
+    }
+
+    /// Chain `chain` of the one-time key at `key` from its secret start to step `to`, by the
+    /// steps of [`wots::chain`]. Every value below the step a signature reveals is secret, so the
+    /// value stays in one place that is wiped when it goes out of scope.
+    fn secret_chain(&self, key: Position, chain: usize, to: u32) -> Zeroizing<Node> {
+        let mut value = self.wots_secret(key, chain);
+        for step in 0..to {
+            let address = key.address(Kind::WotsChain, [key.leaf, chain as u32, step]);
+            *value = self.hashes.f(address, &value);
+        }
+        value
     }
 
     fn wots_public_key(&self, key: Position) -> Node {
-        let endpoints: [Node; WOTS_CHAINS] = core::array::from_fn(|chain| {
-            let secret = self.wots_secret(key, chain);
-            wots::chain(&self.hashes, key, chain, secret, 0, WOTS_MAX_DIGIT)
-        });
+        let endpoints: [Node; WOTS_CHAINS] =
+            core::array::from_fn(|chain| *self.secret_chain(key, chain, WOTS_MAX_DIGIT));
         wots::compress_endpoints(&self.hashes, key, &endpoints)
     }
 
@@ -398,7 +419,7 @@ impl SigningKey {
         message: &Node,
         workers: usize,
         sum_ok: Option<&dyn Fn(usize, bool, u32) -> bool>,
-        out: &mut Vec<u8>,
+        out: &mut &mut [u8],
         stopwatch: &mut Stopwatch,
     ) -> (u64, u32) {
         let search = wots::DigitSearch::new(&self.hashes.pk_seed, key, message);
@@ -428,10 +449,9 @@ impl SigningKey {
             serial()
         };
         let search_ns = stopwatch.lap();
-        out.extend(counter);
+        append(out, &counter);
         for (chain, digit) in wots::digits_from_words(&words).into_iter().enumerate() {
-            let secret = self.wots_secret(key, chain);
-            out.extend(wots::chain(&self.hashes, key, chain, secret, 0, digit));
+            append(out, &self.secret_chain(key, chain, digit)[..]);
         }
         (search_ns, u32::from_be_bytes(counter).saturating_add(1))
     }
@@ -454,11 +474,13 @@ impl SigningKey {
         let mut levels = merkle_levels(&self.hashes, leaves, |h, i| key.tree_node(h, i));
         let merkle_ns = stopwatch.lap();
         for h in live..full {
-            let mut mac = KeyedBlake2b::new(&self.sk_prf, &self.public_key[..N]);
+            let mut mac = KeyedBlake2b::new(&self.sk_prf[..], &self.public_key[..N]);
             mac.update(PRUNED_NODE_LABEL);
             mac.update(&key.tree_node(h as u32, 1));
             let pair = levels.last_mut().unwrap();
-            pair.push(mac.finalize()[..N].try_into().unwrap());
+            let mut tag = [0; 64];
+            mac.finalize_into(&mut tag);
+            pair.push(tag[..N].try_into().unwrap());
             let parent = self
                 .hashes
                 .h(key.tree_node(h as u32 + 1, 0), &pair[0], &pair[1]);
@@ -584,6 +606,25 @@ pub(crate) fn find_smallest_counter_parallel<T: Send>(
     found.expect("one-time counter exhausted")
 }
 
+/// The threads key setup and signing use by default: every available CPU.
+#[cfg(feature = "std")]
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// The threads key setup and signing use by default: one, without the standard library.
+#[cfg(not(feature = "std"))]
+fn default_workers() -> usize {
+    1
+}
+
+/// A heap copy of a secret seed, written in place so that no stack temporary holds it.
+fn boxed(secret: &Node) -> Box<Node> {
+    let mut boxed = Box::new([0; N]);
+    boxed.copy_from_slice(secret);
+    boxed
+}
+
 impl Drop for SigningKey {
     fn drop(&mut self) {
         self.sk_seed.zeroize();
@@ -625,8 +666,39 @@ fn root(levels: &Levels) -> &Node {
 }
 
 #[cfg(test)]
-mod streamed_fors_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn signature_fields_must_fit_in_the_remaining_space() {
+        let mut candidate = [0; 4];
+        let mut remaining = candidate.as_mut_slice();
+        append(&mut remaining, &[1, 2]);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            append(&mut remaining, &[3, 4, 5]);
+        }));
+        assert!(result.is_err());
+        assert_eq!(remaining, &[0, 0]);
+        append(&mut remaining, &[3, 4]);
+        assert!(remaining.is_empty());
+        assert_eq!(candidate, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn key_generation_wipes_the_secret_if_the_first_clock_read_panics() {
+        let mut secret = [0x55; 2 * N];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SigningKey::build(
+                KeyMode::Regular,
+                &mut secret,
+                [0; N],
+                default_workers,
+                || panic!("clock failed"),
+            )
+        }));
+        assert!(result.is_err());
+        assert_eq!(secret, [0; 2 * N]);
+    }
 
     /// Streaming a FORS tree gives the root and sibling path that building every level gives,
     /// for every leaf a signature can choose.

@@ -413,7 +413,7 @@ fn mode_of(case: &Case) -> KeyMode {
 /// from zero with the key's SK.prf.
 fn randomizer_counter(case: &Case) -> u32 {
     let secret = case.inputs.expect("an honest case").secret;
-    let (_, sk_prf) = derive_secrets(secret, mode_of(case));
+    let (_, sk_prf) = derive_secrets(&secret, mode_of(case));
     (0..1 << 20)
         .find(|&counter| {
             randomizer_for(&sk_prf, &case.public_key, &case.message, counter) == case.signature[..N]
@@ -436,7 +436,14 @@ fn custody_case() -> Case {
         })
         .unwrap();
     assert!(verify(&public_key, &message, &signature));
-    let serial = SigningKey::build(KeyMode::Custody, inputs.secret, inputs.pk_seed, 1);
+    let mut secret = inputs.secret;
+    let (serial, _) = SigningKey::build(
+        KeyMode::Custody,
+        &mut secret,
+        inputs.pk_seed,
+        || 1,
+        crate::trace::Stopwatch::off,
+    );
     assert_eq!(serial.public_key(), public_key);
     #[cfg(feature = "std")]
     assert_eq!(serial.sign_with_workers(&message, 1), signature);
@@ -491,12 +498,18 @@ fn json(cases: &[Case]) -> String {
                     format!("[\"{}\"]", trace.omitted_siblings.join("\", \"")),
                 ));
             }
-            let (derived_sk_seed, derived_sk_prf) = derive_secrets(secret, mode);
+            let (derived_sk_seed, derived_sk_prf) = derive_secrets(&secret, mode);
             fields.extend([
                 ("secret", format!("\"{}\"", hex(&secret))),
                 ("pk_seed", format!("\"{}\"", hex(&pk_seed))),
-                ("derived_sk_seed", format!("\"{}\"", hex(&derived_sk_seed))),
-                ("derived_sk_prf", format!("\"{}\"", hex(&derived_sk_prf))),
+                (
+                    "derived_sk_seed",
+                    format!("\"{}\"", hex(&derived_sk_seed[..])),
+                ),
+                (
+                    "derived_sk_prf",
+                    format!("\"{}\"", hex(&derived_sk_prf[..])),
+                ),
                 ("randomizer_counter", randomizer_counter(case).to_string()),
                 ("fors_leaves", format!("{:?}", trace.fors_leaves)),
                 ("hypertree_index", trace.hypertree_index.to_string()),
@@ -782,8 +795,8 @@ fn key_derivation_binds_the_published_parameter_block() {
     let key = counting_inputs().secret;
     let mut secrets = Vec::new();
     for mode in [KeyMode::Regular, KeyMode::Custody] {
-        let derived = derive_secrets(key, mode);
-        for (role, secret) in [(0, derived.0), (1, derived.1)] {
+        let derived = derive_secrets(&key, mode);
+        for (role, secret) in [(0, *derived.0), (1, *derived.1)] {
             // The BLAKE2b key and message exactly as the specification lays them out.
             let mut message = b"ZPQ-B2SB-160/key/v1".to_vec();
             message.extend([mode as u8, role]);
@@ -818,14 +831,14 @@ fn key_derivation_binds_the_published_parameter_block() {
 fn changing_either_secret_half_changes_every_one_time_key() {
     let inputs = counting_inputs();
     let base = key(inputs);
-    let (sk_seed, sk_prf) = derive_secrets(inputs.secret, KeyMode::Regular);
+    let (sk_seed, sk_prf) = derive_secrets(&inputs.secret, KeyMode::Regular);
     let base_leaves: BTreeSet<_> = base.top_levels()[0].iter().collect();
     assert_eq!(base_leaves.len(), 1 << LIVE_HEIGHTS[HEIGHTS.len() - 1]);
 
     for offset in [0, N] {
         let mut changed = inputs;
         changed.secret[offset..offset + N].fill(0x55);
-        let (new_seed, new_prf) = derive_secrets(changed.secret, KeyMode::Regular);
+        let (new_seed, new_prf) = derive_secrets(&changed.secret, KeyMode::Regular);
         assert_ne!(sk_seed, new_seed);
         assert_ne!(sk_prf, new_prf);
 
@@ -854,7 +867,7 @@ fn honest_signers_take_the_first_qualifying_randomizer() {
     honest.push(custody_case());
     for case in honest {
         let secret = case.inputs.unwrap().secret;
-        let (_, sk_prf) = derive_secrets(secret, mode_of(&case));
+        let (_, sk_prf) = derive_secrets(&secret, mode_of(&case));
         let counter = randomizer_counter(&case);
         let public_key: &[u8; PUBLIC_KEY_BYTES] = case.public_key.as_slice().try_into().unwrap();
         let position = |counter| {
@@ -976,10 +989,9 @@ fn keyed_prefix_matches_rustcrypto_at_block_and_counter_boundaries() {
                 let mut reference = Blake2bMac512::new_from_slice(key).unwrap();
                 reference.update(&message);
                 reference.update(&counter.to_be_bytes());
-                assert_eq!(
-                    attempt.finalize()[..],
-                    reference.finalize().into_bytes()[..]
-                );
+                let mut tag = [0; 64];
+                attempt.finalize_into(&mut tag);
+                assert_eq!(tag[..], reference.finalize().into_bytes()[..]);
             }
         }
     }
@@ -1021,12 +1033,14 @@ fn key_length_and_digest_length_are_bound_by_initialization() {
     let mut key = [0; 40];
     key[..20].fill(0xa7);
     let message = b"Bonsai";
-    let short = KeyedBlake2b::new(&key[..20], message).finalize();
-    let long = KeyedBlake2b::new(&key, message).finalize();
+    let mut short = [0; 64];
+    KeyedBlake2b::new(&key[..20], message).finalize_into(&mut short);
+    let mut long = [0; 64];
+    KeyedBlake2b::new(&key, message).finalize_into(&mut long);
     assert_ne!(short, long);
     // The second half of the derivation key is present even when it is all zero.
-    let (seed, _) = derive_secrets(key, KeyMode::Regular);
-    assert_eq!(hex(&seed), "4ea9596e1d573a00e7004ef2706460adcf70447c");
+    let (seed, _) = derive_secrets(&key, KeyMode::Regular);
+    assert_eq!(hex(&seed[..]), "4ea9596e1d573a00e7004ef2706460adcf70447c");
     assert_ne!(short[..], Blake2b512::digest(message)[..]);
     assert_eq!(
         short[..20],

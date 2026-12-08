@@ -16,7 +16,7 @@ description = "Bonsai (ZPQ-B2SB-160), a hash-based signature scheme for Zcash tr
 default = ["std"]
 std = ["sign"]
 # Key generation and signing. Verification alone needs no allocator.
-sign = ["dep:zeroize"]
+sign = ["dep:zeroize", "zeroize/alloc"]
 # Phase timing and hash-call counts for profiling on devices. See `src/trace.rs`.
 trace = []
 
